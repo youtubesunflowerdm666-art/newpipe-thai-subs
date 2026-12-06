@@ -22,6 +22,7 @@ import org.schabi.newpipe.player.helper.PlayerDataSource;
 import org.schabi.newpipe.player.helper.PlayerHelper;
 import org.schabi.newpipe.player.mediaitem.MediaItemTag;
 import org.schabi.newpipe.player.mediaitem.StreamInfoTag;
+import org.schabi.newpipe.player.subtitle.ThaiSubtitleService;
 import org.schabi.newpipe.util.ListHelper;
 
 import java.util.ArrayList;
@@ -184,11 +185,12 @@ public class VideoPlaybackResolver implements PlaybackResolver {
     }
 
     /**
-     * Adds a Thai translation of the best English subtitle track, when YouTube provides one.
+     * Adds a Thai track translated from the best English subtitle track.
      *
-     * <p>YouTube translates timedtext captions server-side when the {@code tlang} query
-     * parameter is set, so the translated track keeps the exact cue timings of the English
-     * source. The parameter is only added to the URL; it is never appended twice.</p>
+     * <p>The English TTML is downloaded once by {@link ThaiSubtitleService}, every cue is
+     * translated and the result is cached, so the track keeps the exact cue timings of the
+     * English source and works even on networks where YouTube's own {@code tlang} translation
+     * is rate limited.</p>
      */
     private void addTranslatedThaiSubtitle(@NonNull final List<MediaSource> mediaSources,
                                            @NonNull final List<SubtitlesStream> subtitles) {
@@ -203,12 +205,19 @@ public class VideoPlaybackResolver implements PlaybackResolver {
             return;
         }
 
-        final String translatedUrl = appendTranslationLanguage(content, "th");
-        addSubtitleSource(mediaSources,
-                translatedUrl,
-                mediaFormat.getMimeType(),
-                context.getString(R.string.caption_translated_thai),
-                C.ROLE_FLAG_CAPTION);
+        final Uri translatedUri = ThaiSubtitleService.start(context, content);
+        if (translatedUri == null) {
+            return;
+        }
+
+        final MediaItem.SubtitleConfiguration configuration =
+                new MediaItem.SubtitleConfiguration.Builder(translatedUri)
+                        .setMimeType(mediaFormat.getMimeType())
+                        .setRoleFlags(C.ROLE_FLAG_CAPTION)
+                        .setLanguage(context.getString(R.string.caption_translated_thai))
+                        .build();
+        mediaSources.add(dataSource.getThaiSubtitleMediaSourceFactory()
+                .createMediaSource(configuration, TIME_UNSET));
     }
 
     @Nullable
@@ -243,19 +252,6 @@ public class VideoPlaybackResolver implements PlaybackResolver {
         return host != null
                 && (host.equals("youtube.com") || host.endsWith(".youtube.com"))
                 && "/api/timedtext".equals(path);
-    }
-
-    @NonNull
-    private static String appendTranslationLanguage(@NonNull final String url,
-                                                    @NonNull final String languageCode) {
-        // The extractor strips tlang from base URLs, but guard against adding it twice.
-        if (Uri.parse(url).getQueryParameter("tlang") != null) {
-            return url;
-        }
-        // Do not rebuild the URL with Uri.Builder: the query contains signed parameters and
-        // rebuilding may re-encode them. Appending keeps the signed part byte-for-byte.
-        final String separator = url.contains("?") ? "&" : "?";
-        return url + separator + "tlang=" + Uri.encode(languageCode);
     }
 
     /**

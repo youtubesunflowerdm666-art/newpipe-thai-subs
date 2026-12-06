@@ -29,6 +29,7 @@ import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.Youtub
 import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.YoutubeProgressiveDashManifestCreator;
 import org.schabi.newpipe.player.datasource.NonUriHlsDataSourceFactory;
 import org.schabi.newpipe.player.datasource.YoutubeHttpDataSource;
+import org.schabi.newpipe.player.subtitle.ThaiSubtitleDataSource;
 
 import java.io.File;
 
@@ -70,6 +71,7 @@ public class PlayerDataSource {
     // Generic Data Source Factories (without or with cache)
     private final DataSource.Factory cachelessDataSourceFactory;
     private final CacheFactory cacheDataSourceFactory;
+    private final DataSource.Factory thaiSubtitleDataSourceFactory;
 
     // YouTube-specific Data Source Factories (with cache)
     // They use YoutubeHttpDataSource.Factory, with different parameters each
@@ -92,6 +94,7 @@ public class PlayerDataSource {
                 .setTransferListener(transferListener);
         cacheDataSourceFactory = new CacheFactory(context, transferListener, cache,
                 new DefaultHttpDataSource.Factory().setUserAgent(DownloaderImpl.USER_AGENT));
+        thaiSubtitleDataSourceFactory = new ThaiSubtitleDataSource.Factory();
 
         // YouTube-specific data source factories use getYoutubeHttpDataSourceFactory()
         ytHlsCacheDataSourceFactory = new CacheFactory(context, transferListener, cache,
@@ -169,6 +172,14 @@ public class PlayerDataSource {
 
     public SingleSampleMediaSource.Factory getSingleSampleMediaSourceFactory() {
         return new SingleSampleMediaSource.Factory(cacheDataSourceFactory);
+    }
+
+    /**
+     * Creates subtitle sources for the translated Thai track, which is generated in memory by
+     * {@link org.schabi.newpipe.player.subtitle.ThaiSubtitleService} instead of downloaded.
+     */
+    public SingleSampleMediaSource.Factory getThaiSubtitleMediaSourceFactory() {
+        return new SingleSampleMediaSource.Factory(thaiSubtitleDataSourceFactory);
     }
     //endregion
 

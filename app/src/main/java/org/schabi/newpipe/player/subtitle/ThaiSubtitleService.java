@@ -189,7 +189,8 @@ public final class ThaiSubtitleService {
             if (live != null) {
                 final byte[] partial = live.toTtml();
                 if (partial.length > 0) {
-                    Log.i(TAG, "Serving " + live.progress() + " of the Thai track while it finishes");
+                    Log.i(TAG, "Serving " + live.progress()
+                            + " of the Thai track while it finishes");
                     return partial;
                 }
             }
@@ -231,6 +232,13 @@ public final class ThaiSubtitleService {
             track.writeProgress(progressFile);
 
             final byte[] bytes = track.toTtml();
+            if (track.translatedCount() < cues.size()) {
+                // A throttled run must not be cached as if it were finished, otherwise the
+                // missing half would never be translated on a later attempt.
+                Log.w(TAG, "Thai captions incomplete: " + track.progress()
+                        + ", keeping progress for the next attempt");
+                return bytes;
+            }
             writeAll(cacheFile(context, key, ".ttml"), bytes);
             Log.d(TAG, "Thai captions ready in "
                     + (System.currentTimeMillis() - startedAt) + " ms");
@@ -721,8 +729,8 @@ public final class ThaiSubtitleService {
             if (!file.isFile()) {
                 return;
             }
-            try {
-                final JSONObject root = new JSONObject(readStream(new FileInputStream(file)));
+            try (InputStream input = new FileInputStream(file)) {
+                final JSONObject root = new JSONObject(readStream(input));
                 final JSONArray values = root.optJSONArray("translations");
                 if (values == null || values.length() != cues.size()) {
                     return;

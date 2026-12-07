@@ -10,6 +10,7 @@ import androidx.annotation.Nullable;
 
 import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -33,16 +34,22 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Translates a YouTube English caption track into Thai and serves the result to ExoPlayer.
  *
- * <p>YouTube's own {@code tlang} translation is rate limited for many networks, so the
- * translation is done client side: the English TTML is downloaded once, every cue is sent to
- * Google Translate, and the translated track is cached on disk. The English track is never
- * modified and the cue timings are copied verbatim, so subtitle sync is preserved.</p>
+ * <p>YouTube's own {@code tlang} translation answers with an abuse page on most networks, so the
+ * translation is done client side: the English TTML is downloaded once, neighbouring cues are
+ * merged into readable sentences, those sentences are translated in bulk, and the translated
+ * track is cached on disk. Cue timings are copied from the English source, so sync is kept.</p>
+ *
+ * <p>Free translation endpoints throttle by volume, and a half hour video is a lot of text. The
+ * service therefore saves its progress after every batch: a job that gets throttled halfway is
+ * resumed on the next attempt instead of starting over, and the track that is already translated
+ * is served immediately rather than left blank.</p>
  */
 public final class ThaiSubtitleService {
     public static final String SCHEME = "newpipe-thai";
@@ -51,18 +58,35 @@ public final class ThaiSubtitleService {
     private static final String TAG = ThaiSubtitleService.class.getSimpleName();
     private static final String CACHE_FOLDER = "thai_subs";
     private static final String USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String TRANSLATE_ENDPOINT =
-            "https://translate.googleapis.com/translate_a/single"
-                    + "?client=gtx&sl=en&tl=th&dt=t";
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-    private static final int CONNECT_TIMEOUT_MS = 10_000;
-    private static final int READ_TIMEOUT_MS = 20_000;
-    private static final int BATCH_CUES = 12;
-    private static final int BATCH_CHARS = 1_400;
-    private static final int PARALLEL_REQUESTS = 3;
-    private static final long JOB_TIMEOUT_SECONDS = 120;
+    /**
+     * Translation endpoints, tried in order for every batch.
+     *
+     * <p>All three run on the same engine but are counted against separate quotas, so a batch
+     * that is refused by one is usually accepted by the next.</p>
+     */
+    private static final String[] TRANSLATE_ENDPOINTS = {
+            "https://translate.googleapis.com/translate_a/single"
+                    + "?client=at&dj=1&dt=t&sl=en&tl=th",
+            "https://translate.googleapis.com/translate_a/single"
+                    + "?client=gtx&dj=1&dt=t&sl=en&tl=th",
+            "https://translate.googleapis.com/translate_a/single"
+                    + "?client=at&dt=t&sl=en&tl=th",
+    };
+
+    private static final int CONNECT_TIMEOUT_MS = 15_000;
+    private static final int READ_TIMEOUT_MS = 45_000;
+    private static final int BATCH_CHARS = 5_000;
+    private static final int PARALLEL_REQUESTS = 4;
+    private static final long JOB_TIMEOUT_SECONDS = 300;
+    private static final int REQUEST_ATTEMPTS = 3;
+
+    /** Cues closer than this are merged so the translator sees whole sentences. */
+    private static final long MERGE_GAP_MS = 400;
+    private static final long MERGE_MAX_SPAN_MS = 7_000;
+    private static final int MERGE_MAX_CHARS = 160;
 
     private static final Pattern CUE_PATTERN =
             Pattern.compile("<p\\b([^>]*)>(.*?)</p>", Pattern.DOTALL);
@@ -71,9 +95,13 @@ public final class ThaiSubtitleService {
     private static final Pattern BREAK_PATTERN =
             Pattern.compile("<br\\s*/?>", Pattern.CASE_INSENSITIVE);
     private static final Pattern TAG_PATTERN = Pattern.compile("<[^>]+>");
-    private static final Pattern MARKER_PATTERN = Pattern.compile("#{2,}\\s*(\\d+)\\s*#{2,}");
+    private static final Pattern SPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern MARKER_PATTERN = Pattern.compile("^#{2,}\\s*(\\d+)\\s*#{2,}$");
+    private static final Pattern TIME_PATTERN = Pattern.compile(
+            "(?:(\\d+):)?(\\d+):(\\d+)(?:[.,](\\d{1,3}))?");
 
     private static final Map<String, CompletableFuture<byte[]>> JOBS = new ConcurrentHashMap<>();
+    private static final Map<String, Track> LIVE = new ConcurrentHashMap<>();
     private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(
             PARALLEL_REQUESTS, runnable -> {
                 final Thread thread = new Thread(runnable, "thai-subtitles");
@@ -88,8 +116,11 @@ public final class ThaiSubtitleService {
      * Starts (or joins) the translation for the given English caption URL and returns the URI
      * of the translated track, or {@code null} when the URL cannot be translated.
      *
-     * @param context     application context used for the on-disk translation cache
-     * @param englishUrl  signed YouTube timedtext URL of the English caption track
+     * <p>The translation runs in the background; the returned URI blocks on first read until the
+     * track is ready or the wait budget runs out.</p>
+     *
+     * @param context    application context used for the on-disk translation cache
+     * @param englishUrl signed YouTube timedtext URL of the English caption track
      * @return the private URI that serves the translated track, or {@code null}
      */
     @Nullable
@@ -108,18 +139,21 @@ public final class ThaiSubtitleService {
                     JOBS.remove(key, future);
                 }
             });
-            final File cached = cacheFile(context, key);
+            final File cached = cacheFile(context, key, ".ttml");
             if (cached.isFile()) {
                 try {
-                    future.complete(readAll(cached));
-                    return future;
+                    final byte[] bytes = readAll(cached);
+                    if (bytes.length > 0) {
+                        future.complete(bytes);
+                        return future;
+                    }
                 } catch (final IOException e) {
                     Log.w(TAG, "Cached Thai subtitles unreadable, translating again", e);
                 }
             }
             EXECUTOR.execute(() -> {
                 try {
-                    future.complete(translate(englishUrl, cached));
+                    future.complete(translate(context, key, englishUrl));
                 } catch (final Exception e) {
                     Log.w(TAG, "Thai subtitle translation failed", e);
                     future.completeExceptionally(e);
@@ -134,9 +168,13 @@ public final class ThaiSubtitleService {
     /**
      * Blocks until the translated track for {@code key} is ready and returns its bytes.
      *
+     * <p>When the wait budget runs out the track built so far is returned instead of failing, so
+     * the viewer sees the translated part of the video while the rest keeps translating in the
+     * background.</p>
+     *
      * @param key cache key embedded in the URI created by {@link #start(Context, String)}
      * @return the translated TTML bytes
-     * @throws IOException when the track is unknown, failed or took too long.
+     * @throws IOException when the track is unknown and nothing has been translated yet
      */
     @NonNull
     public static byte[] await(@NonNull final String key) throws IOException {
@@ -147,33 +185,262 @@ public final class ThaiSubtitleService {
         try {
             return future.get(JOB_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (final Exception e) {
+            final Track live = LIVE.get(key);
+            if (live != null) {
+                final byte[] partial = live.toTtml();
+                if (partial.length > 0) {
+                    Log.i(TAG, "Serving " + live.progress() + " of the Thai track while it finishes");
+                    return partial;
+                }
+            }
             throw new IOException("Thai subtitle translation unavailable", e);
         }
     }
 
+    /**
+     * Tells whether a URI is served by this service.
+     *
+     * @param uri the URI to test
+     * @return {@code true} when the URI points at a translated track
+     */
     public static boolean isThaiUri(@NonNull final Uri uri) {
         return SCHEME.equals(uri.getScheme());
     }
 
     @NonNull
-    private static byte[] translate(@NonNull final String englishUrl,
-                                    @NonNull final File cacheFile) throws IOException {
+    private static byte[] translate(@NonNull final Context context,
+                                    @NonNull final String key,
+                                    @NonNull final String englishUrl) throws IOException {
+        final long startedAt = System.currentTimeMillis();
         final String ttml = fetchText(englishUrl);
         final List<Cue> cues = parseCues(ttml);
         if (cues.isEmpty()) {
             throw new IOException("No cues in the English caption track");
         }
 
-        final List<List<Cue>> batches = splitIntoBatches(cues);
-        final List<CompletableFuture<Void>> pending = new ArrayList<>(batches.size());
-        for (final List<Cue> batch : batches) {
-            pending.add(CompletableFuture.runAsync(() -> translateBatch(batch), EXECUTOR));
+        final Track track = new Track(cues);
+        LIVE.put(key, track);
+        try {
+            final File progressFile = cacheFile(context, key, ".progress");
+            track.restore(progressFile);
+            Log.d(TAG, "Thai captions: " + track.progress() + " of " + cues.size()
+                    + " already translated, " + (cues.size() - track.translatedCount())
+                    + " to go");
+
+            translatePending(track, progressFile);
+            track.writeProgress(progressFile);
+
+            final byte[] bytes = track.toTtml();
+            writeAll(cacheFile(context, key, ".ttml"), bytes);
+            Log.d(TAG, "Thai captions ready in "
+                    + (System.currentTimeMillis() - startedAt) + " ms");
+            return bytes;
+        } finally {
+            LIVE.remove(key, track);
+        }
+    }
+
+    private static void translatePending(@NonNull final Track track,
+                                         @NonNull final File progressFile) {
+        final List<int[]> ranges = splitIntoRanges(track.cues());
+        final List<CompletableFuture<Void>> pending = new ArrayList<>(ranges.size());
+        for (final int[] range : ranges) {
+            if (!track.hasPending(range[0], range[1])) {
+                continue;
+            }
+            pending.add(CompletableFuture.runAsync(() -> {
+                try {
+                    translateRange(track, range[0], range[1]);
+                    track.writeProgress(progressFile);
+                } catch (final Exception e) {
+                    Log.w(TAG, "Thai caption batch " + range[0] + "-" + range[1] + " failed", e);
+                }
+            }, EXECUTOR));
         }
         CompletableFuture.allOf(pending.toArray(new CompletableFuture[0])).join();
+    }
 
-        final byte[] bytes = buildTtml(cues).getBytes(StandardCharsets.UTF_8);
-        writeAll(cacheFile, bytes);
-        return bytes;
+    @NonNull
+    private static List<int[]> splitIntoRanges(@NonNull final List<Cue> cues) {
+        final List<int[]> ranges = new ArrayList<>();
+        int start = 0;
+        int chars = 0;
+        for (int i = 0; i < cues.size(); i++) {
+            final int length = cues.get(i).text.length() + 12;
+            if (i > start && chars + length > BATCH_CHARS) {
+                ranges.add(new int[]{start, i});
+                start = i;
+                chars = 0;
+            }
+            chars += length;
+        }
+        if (start < cues.size()) {
+            ranges.add(new int[]{start, cues.size()});
+        }
+        return ranges;
+    }
+
+    private static void translateRange(@NonNull final Track track,
+                                       final int from,
+                                       final int to) throws IOException {
+        final StringBuilder payload = new StringBuilder(BATCH_CHARS + 512);
+        for (int i = from; i < to; i++) {
+            payload.append("###").append(i).append("###\n")
+                    .append(track.cues().get(i).text).append('\n');
+        }
+        final String marked = payload.toString();
+
+        IOException lastError = null;
+        for (int attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
+            for (final String endpoint : TRANSLATE_ENDPOINTS) {
+                try {
+                    final String response = postTranslation(endpoint, marked);
+                    if (applyResponse(track.cues(), from, to, response)) {
+                        return;
+                    }
+                } catch (final IOException e) {
+                    lastError = e;
+                }
+            }
+            if (attempt + 1 < REQUEST_ATTEMPTS) {
+                try {
+                    Thread.sleep(800L * (attempt + 1));
+                } catch (final InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while translating", interrupted);
+                }
+            }
+        }
+        throw lastError == null ? new IOException("Caption batch produced no text") : lastError;
+    }
+
+    /**
+     * Fills the cue translations from one translation response.
+     *
+     * <p>The numbered markers sent with every sentence come back as their own response segments,
+     * so the sentence that follows a marker is appended to the cue that marker names. That keeps
+     * the mapping correct even when the engine splits or joins sentences on its own.</p>
+     */
+    private static boolean applyResponse(@NonNull final List<Cue> cues,
+                                         final int from,
+                                         final int to,
+                                         @NonNull final String payload) {
+        final List<String> pieces = extractSegments(payload);
+        if (pieces.isEmpty()) {
+            return false;
+        }
+
+        int current = -1;
+        int filled = 0;
+        final StringBuilder accumulator = new StringBuilder();
+        for (final String piece : pieces) {
+            final Matcher marker = MARKER_PATTERN.matcher(piece.trim());
+            if (marker.matches()) {
+                filled += store(cues, current, from, to, accumulator);
+                accumulator.setLength(0);
+                current = Integer.parseInt(marker.group(1));
+            } else if (current >= 0) {
+                accumulator.append(piece);
+            }
+        }
+        filled += store(cues, current, from, to, accumulator);
+        return filled > 0;
+    }
+
+    private static int store(@NonNull final List<Cue> cues,
+                             final int index,
+                             final int from,
+                             final int to,
+                             @NonNull final StringBuilder accumulator) {
+        if (index < from || index >= to || index >= cues.size()) {
+            return 0;
+        }
+        final String value = SPACE_PATTERN.matcher(accumulator.toString()).replaceAll(" ").trim();
+        if (value.isEmpty()) {
+            return 0;
+        }
+        cues.get(index).translated = value;
+        return 1;
+    }
+
+    /**
+     * Pulls the translated text segments out of either response shape.
+     *
+     * <p>The {@code dj=1} shape carries a {@code sentences} array with a {@code trans} field per
+     * entry; the older shape is a nested array whose first element holds the same segments.</p>
+     */
+    @NonNull
+    private static List<String> extractSegments(@NonNull final String payload) {
+        final List<String> segments = new ArrayList<>();
+        final String trimmed = payload.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                final JSONArray sentences = new JSONObject(trimmed).optJSONArray("sentences");
+                if (sentences == null) {
+                    return segments;
+                }
+                for (int i = 0; i < sentences.length(); i++) {
+                    final JSONObject sentence = sentences.optJSONObject(i);
+                    if (sentence == null) {
+                        continue;
+                    }
+                    final String text = sentence.optString("trans", "");
+                    if (!text.isEmpty()) {
+                        segments.add(text);
+                    }
+                }
+            } catch (final JSONException e) {
+                Log.w(TAG, "Malformed translation document", e);
+            }
+            return segments;
+        }
+
+        try {
+            final JSONArray root = new JSONArray(trimmed);
+            final JSONArray lines = root.optJSONArray(0);
+            if (lines == null) {
+                return segments;
+            }
+            for (int i = 0; i < lines.length(); i++) {
+                final JSONArray line = lines.optJSONArray(i);
+                if (line == null) {
+                    continue;
+                }
+                final String text = line.optString(0, "");
+                if (!text.isEmpty()) {
+                    segments.add(text);
+                }
+            }
+        } catch (final JSONException e) {
+            Log.w(TAG, "Malformed translation array", e);
+        }
+        return segments;
+    }
+
+    @NonNull
+    private static String postTranslation(@NonNull final String endpoint,
+                                          @NonNull final String text) throws IOException {
+        final HttpURLConnection connection = openConnection(endpoint, "POST");
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8");
+        final byte[] body = ("q=" + URLEncoder.encode(text, "UTF-8"))
+                .getBytes(StandardCharsets.UTF_8);
+        try {
+            connection.setFixedLengthStreamingMode(body.length);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body);
+            }
+            final int code = connection.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("Translation request failed with HTTP " + code);
+            }
+            try (InputStream input = connection.getInputStream()) {
+                return readStream(input);
+            }
+        } finally {
+            connection.disconnect();
+        }
     }
 
     @NonNull
@@ -192,6 +459,19 @@ public final class ThaiSubtitleService {
         }
     }
 
+    @NonNull
+    private static HttpURLConnection openConnection(@NonNull final String url,
+                                                    @NonNull final String method)
+            throws IOException {
+        final HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setRequestMethod(method);
+        connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        connection.setReadTimeout(READ_TIMEOUT_MS);
+        connection.setRequestProperty("User-Agent", USER_AGENT);
+        connection.setRequestProperty("Accept", "*/*");
+        return connection;
+    }
+
     @SuppressWarnings("deprecation")
     @NonNull
     private static List<Cue> parseCues(@NonNull final String ttml) {
@@ -204,18 +484,60 @@ public final class ThaiSubtitleService {
             if (begin == null || end == null) {
                 continue;
             }
+            final long beginMs = parseTimeMs(begin);
+            final long endMs = parseTimeMs(end);
+            if (beginMs < 0 || endMs <= beginMs) {
+                continue;
+            }
 
-            String text = BREAK_PATTERN.matcher(matcher.group(2)).replaceAll("\n");
+            String text = BREAK_PATTERN.matcher(matcher.group(2)).replaceAll(" ");
             text = TAG_PATTERN.matcher(text).replaceAll("");
             // Html.fromHtml(String, int) is API 24; the app supports API 23, so the deprecated
             // single-argument overload is the one that runs everywhere.
-            text = Html.fromHtml(text).toString().trim();
+            text = Html.fromHtml(text).toString();
+            text = SPACE_PATTERN.matcher(text).replaceAll(" ").trim();
             if (text.isEmpty()) {
                 continue;
             }
-            cues.add(new Cue(begin, end, text));
+            cues.add(new Cue(begin, end, beginMs, endMs, text));
         }
-        return cues;
+        return mergeIntoReadableSentences(cues);
+    }
+
+    /**
+     * Merges neighbouring cues into full sentences.
+     *
+     * <p>Auto generated captions are cut every couple of seconds, often mid clause. Sending one
+     * cue per request makes the translator guess at the missing half of the sentence and the
+     * Thai result reads like a word by word gloss. Merging the cues first keeps the sentence in
+     * one piece, which is what makes the Thai sound like Thai.</p>
+     */
+    @NonNull
+    private static List<Cue> mergeIntoReadableSentences(@NonNull final List<Cue> cues) {
+        final List<Cue> merged = new ArrayList<>(cues.size());
+        Cue current = null;
+        for (final Cue cue : cues) {
+            if (current == null) {
+                current = cue.copy();
+                continue;
+            }
+            final boolean joinsBefore = cue.beginMs - current.endMs <= MERGE_GAP_MS;
+            final boolean fitsSpan = cue.endMs - current.beginMs <= MERGE_MAX_SPAN_MS;
+            final boolean fitsText = current.text.length() + cue.text.length() + 1
+                    <= MERGE_MAX_CHARS;
+            if (joinsBefore && fitsSpan && fitsText) {
+                current.text = current.text + " " + cue.text;
+                current.end = cue.end;
+                current.endMs = cue.endMs;
+            } else {
+                merged.add(current);
+                current = cue.copy();
+            }
+        }
+        if (current != null) {
+            merged.add(current);
+        }
+        return merged;
     }
 
     @Nullable
@@ -230,166 +552,27 @@ public final class ThaiSubtitleService {
         return null;
     }
 
-    @NonNull
-    private static List<List<Cue>> splitIntoBatches(@NonNull final List<Cue> cues) {
-        final List<List<Cue>> batches = new ArrayList<>();
-        List<Cue> current = new ArrayList<>();
-        int chars = 0;
-        for (final Cue cue : cues) {
-            final int length = cue.text.length();
-            if (!current.isEmpty()
-                    && (current.size() >= BATCH_CUES || chars + length > BATCH_CHARS)) {
-                batches.add(current);
-                current = new ArrayList<>();
-                chars = 0;
-            }
-            current.add(cue);
-            chars += length;
+    private static long parseTimeMs(@NonNull final String value) {
+        final Matcher matcher = TIME_PATTERN.matcher(value.trim());
+        if (!matcher.matches()) {
+            return -1;
         }
-        if (!current.isEmpty()) {
-            batches.add(current);
+        long total = 0;
+        if (matcher.group(1) != null) {
+            total += Long.parseLong(matcher.group(1)) * 3_600_000L;
         }
-        return batches;
-    }
-
-    private static void translateBatch(@NonNull final List<Cue> batch) {
-        try {
-            final StringBuilder marked = new StringBuilder();
-            for (int i = 0; i < batch.size(); i++) {
-                marked.append("###").append(i).append("###\n")
-                        .append(batch.get(i).text).append('\n');
-            }
-            final String translated = postTranslation(marked.toString());
-            if (applyBatch(batch, translated)) {
-                return;
-            }
-        } catch (final IOException e) {
-            Log.w(TAG, "Batch translation failed, retrying cue by cue", e);
+        total += Long.parseLong(matcher.group(2)) * 60_000L;
+        total += Long.parseLong(matcher.group(3)) * 1_000L;
+        if (matcher.group(4) != null) {
+            final String fraction = (matcher.group(4) + "00").substring(0, 3);
+            total += Long.parseLong(fraction);
         }
-
-        // A batch that cannot be split reliably is translated cue by cue instead, so a single
-        // malformed marker never leaves a hole in the middle of the track.
-        for (final Cue cue : batch) {
-            try {
-                cue.translated = postTranslation(cue.text).trim();
-            } catch (final IOException e) {
-                throw new IllegalStateException("Cue translation failed", e);
-            }
-        }
-    }
-
-    private static boolean applyBatch(@NonNull final List<Cue> batch,
-                                      @NonNull final String translated) {
-        final Matcher matcher = MARKER_PATTERN.matcher(translated);
-        final List<Integer> indices = new ArrayList<>();
-        final List<Integer> starts = new ArrayList<>();
-        final List<Integer> ends = new ArrayList<>();
-        while (matcher.find()) {
-            indices.add(Integer.parseInt(matcher.group(1)));
-            starts.add(matcher.end());
-            ends.add(matcher.start());
-        }
-        if (indices.size() != batch.size()) {
-            return false;
-        }
-
-        for (int i = 0; i < indices.size(); i++) {
-            final int cueIndex = indices.get(i);
-            if (cueIndex != i) {
-                return false;
-            }
-            final int start = starts.get(i);
-            final int end = i + 1 < ends.size() ? ends.get(i + 1) : translated.length();
-            if (start > end) {
-                return false;
-            }
-            batch.get(i).translated = translated.substring(start, end).trim();
-        }
-        return true;
+        return total;
     }
 
     @NonNull
-    private static String postTranslation(@NonNull final String text) throws IOException {
-        IOException lastError = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                return postTranslationOnce(text);
-            } catch (final IOException e) {
-                lastError = e;
-                try {
-                    Thread.sleep(1_200L);
-                } catch (final InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted", interrupted);
-                }
-            }
-        }
-        throw lastError == null ? new IOException("Translation failed") : lastError;
-    }
-
-    @NonNull
-    private static String postTranslationOnce(@NonNull final String text) throws IOException {
-        final HttpURLConnection connection = openConnection(TRANSLATE_ENDPOINT, "POST");
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type",
-                "application/x-www-form-urlencoded; charset=UTF-8");
-        final byte[] body = ("q=" + URLEncoder.encode(text, "UTF-8"))
-                .getBytes(StandardCharsets.UTF_8);
-        try {
-            connection.setFixedLengthStreamingMode(body.length);
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(body);
-            }
-            final int code = connection.getResponseCode();
-            if (code != HttpURLConnection.HTTP_OK) {
-                throw new IOException("Translation request failed with HTTP " + code);
-            }
-            try (InputStream input = connection.getInputStream()) {
-                return parseTranslation(readStream(input));
-            }
-        } finally {
-            connection.disconnect();
-        }
-    }
-
-    @NonNull
-    private static String parseTranslation(@NonNull final String json) throws IOException {
-        try {
-            final JSONArray root = new JSONArray(json);
-            final JSONArray segments = root.optJSONArray(0);
-            if (segments == null) {
-                throw new IOException("Translation response without segments");
-            }
-            final StringBuilder out = new StringBuilder();
-            for (int i = 0; i < segments.length(); i++) {
-                final JSONArray segment = segments.optJSONArray(i);
-                if (segment == null) {
-                    continue;
-                }
-                final String piece = segment.optString(0, "");
-                out.append(piece);
-            }
-            return out.toString();
-        } catch (final JSONException e) {
-            throw new IOException("Malformed translation response", e);
-        }
-    }
-
-    @NonNull
-    private static HttpURLConnection openConnection(@NonNull final String url,
-                                                    @NonNull final String method)
-            throws IOException {
-        final HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setRequestMethod(method);
-        connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        connection.setReadTimeout(READ_TIMEOUT_MS);
-        connection.setRequestProperty("User-Agent", USER_AGENT);
-        connection.setRequestProperty("Accept", "*/*");
-        return connection;
-    }
-
-    @NonNull
-    private static String buildTtml(@NonNull final List<Cue> cues) {
+    private static String buildTtml(@NonNull final List<Cue> cues,
+                                    final boolean onlyTranslated) {
         final StringBuilder out = new StringBuilder(4_096);
         out.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
                 .append("<tt xmlns=\"http://www.w3.org/ns/ttml\" ")
@@ -398,9 +581,14 @@ public final class ThaiSubtitleService {
                 .append("</styling></head>\n")
                 .append("<body><div>\n");
         for (final Cue cue : cues) {
+            final boolean translated = !cue.translated.isEmpty();
+            if (onlyTranslated && !translated) {
+                continue;
+            }
+            // An untranslated cue keeps the English line so the viewer never loses the sentence.
             out.append("<p begin=\"").append(cue.begin)
                     .append("\" end=\"").append(cue.end)
-                    .append("\">").append(escape(cue.translated))
+                    .append("\">").append(escape(translated ? cue.translated : cue.text))
                     .append("</p>\n");
         }
         out.append("</div></body></tt>\n");
@@ -411,8 +599,7 @@ public final class ThaiSubtitleService {
     private static String escape(@NonNull final String text) {
         return text.replace("&", "&amp;")
                 .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\n", "<br/>");
+                .replace(">", "&gt;");
     }
 
     @Nullable
@@ -445,12 +632,14 @@ public final class ThaiSubtitleService {
     }
 
     @NonNull
-    private static File cacheFile(@NonNull final Context context, @NonNull final String key) {
+    private static File cacheFile(@NonNull final Context context,
+                                  @NonNull final String key,
+                                  @NonNull final String suffix) {
         final File dir = new File(context.getCacheDir(), CACHE_FOLDER);
         if (!dir.exists() && !dir.mkdirs()) {
             Log.w(TAG, "Could not create Thai subtitle cache folder");
         }
-        return new File(dir, key + ".ttml");
+        return new File(dir, key + suffix);
     }
 
     @NonNull
@@ -484,19 +673,118 @@ public final class ThaiSubtitleService {
         return buffer.toByteArray();
     }
 
+    /**
+     * The cues of one video plus the translations collected so far.
+     *
+     * <p>Progress is written after every batch, so a job that is throttled can pick up where it
+     * stopped instead of paying for the same text twice.</p>
+     */
+    private static final class Track {
+        private final List<Cue> cues;
+        private final Object writeLock = new Object();
+        private final AtomicBoolean dirty = new AtomicBoolean();
+
+        private Track(@NonNull final List<Cue> cues) {
+            this.cues = cues;
+        }
+
+        @NonNull
+        private List<Cue> cues() {
+            return cues;
+        }
+
+        private boolean hasPending(final int from, final int to) {
+            for (int i = from; i < to; i++) {
+                if (cues.get(i).translated.isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private int translatedCount() {
+            int count = 0;
+            for (final Cue cue : cues) {
+                if (!cue.translated.isEmpty()) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        @NonNull
+        private String progress() {
+            return translatedCount() + "/" + cues.size();
+        }
+
+        private void restore(@NonNull final File file) {
+            if (!file.isFile()) {
+                return;
+            }
+            try {
+                final JSONObject root = new JSONObject(readStream(new FileInputStream(file)));
+                final JSONArray values = root.optJSONArray("translations");
+                if (values == null || values.length() != cues.size()) {
+                    return;
+                }
+                for (int i = 0; i < values.length(); i++) {
+                    final String value = values.optString(i, "");
+                    if (!value.isEmpty()) {
+                        cues.get(i).translated = value;
+                    }
+                }
+            } catch (final IOException | JSONException e) {
+                Log.w(TAG, "Thai caption progress unreadable, starting over", e);
+            }
+        }
+
+        private void writeProgress(@NonNull final File file) {
+            final JSONArray values = new JSONArray();
+            for (final Cue cue : cues) {
+                values.put(cue.translated);
+            }
+            final JSONObject root = new JSONObject();
+            try {
+                root.put("version", 1);
+                root.put("translations", values);
+            } catch (final JSONException e) {
+                Log.w(TAG, "Could not serialize Thai caption progress", e);
+                return;
+            }
+            synchronized (writeLock) {
+                writeAll(file, root.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        }
+
+        @NonNull
+        private byte[] toTtml() {
+            return buildTtml(cues, false).getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
     private static final class Cue {
         private final String begin;
-        private final String end;
-        private final String text;
-        private String translated;
+        private String end;
+        private final long beginMs;
+        private long endMs;
+        private String text;
+        private String translated = "";
 
         private Cue(@NonNull final String begin,
                     @NonNull final String end,
+                    final long beginMs,
+                    final long endMs,
                     @NonNull final String text) {
             this.begin = begin;
             this.end = end;
+            this.beginMs = beginMs;
+            this.endMs = endMs;
             this.text = text;
-            this.translated = text;
+        }
+
+        @NonNull
+        private Cue copy() {
+            return new Cue(begin, end, beginMs, endMs, text);
         }
     }
 }

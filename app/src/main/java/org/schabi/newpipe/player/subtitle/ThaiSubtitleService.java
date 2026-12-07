@@ -705,6 +705,16 @@ public final class ThaiSubtitleService {
         if (current != null) {
             merged.add(current);
         }
+        // YouTube never shows two caption blocks at once. Auto generated captions roll, so the
+        // next block often starts before the previous one ends; ending the earlier block at the
+        // moment the next one arrives keeps one caption on screen and drops the repeated tail.
+        for (int i = 1; i < merged.size(); i++) {
+            final Cue previous = merged.get(i - 1);
+            final Cue next = merged.get(i);
+            if (previous.endMs > next.beginMs) {
+                previous.endMs = Math.max(previous.beginMs + 1, next.beginMs - 1);
+            }
+        }
         return merged;
     }
 

@@ -11,6 +11,7 @@ import androidx.annotation.Nullable;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.schabi.newpipe.R;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -34,7 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -79,6 +79,7 @@ public final class ThaiSubtitleService {
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 45_000;
     private static final int BATCH_CHARS = 5_000;
+    private static final int MAX_RANGE_CUES = 100;
     private static final int PARALLEL_REQUESTS = 4;
     private static final long JOB_TIMEOUT_SECONDS = 300;
     private static final int REQUEST_ATTEMPTS = 3;
@@ -220,6 +221,8 @@ public final class ThaiSubtitleService {
         }
 
         final Track track = new Track(cues);
+        track.setApiBase(context.getString(R.string.thai_subs_api_endpoint).trim());
+        track.setApiToken(context.getString(R.string.thai_subs_api_token).trim());
         LIVE.put(key, track);
         try {
             final File progressFile = cacheFile(context, key, ".progress");
@@ -275,7 +278,10 @@ public final class ThaiSubtitleService {
         int chars = 0;
         for (int i = 0; i < cues.size(); i++) {
             final int length = cues.get(i).text.length() + 12;
-            if (i > start && chars + length > BATCH_CHARS) {
+            // The segment cap matches the limit of the translation API, so one range is always
+            // one request no matter which path answers it.
+            final boolean full = chars + length > BATCH_CHARS || i - start >= MAX_RANGE_CUES;
+            if (i > start && full) {
                 ranges.add(new int[]{start, i});
                 start = i;
                 chars = 0;
@@ -288,9 +294,96 @@ public final class ThaiSubtitleService {
         return ranges;
     }
 
+    /**
+     * Translates one range through the configured translation API.
+     *
+     * <p>The service keeps the cache and rotates engines server side, which is what keeps a
+     * long video from tripping the per address limits that the public endpoints apply to a
+     * phone.</p>
+     *
+     * @param track the track being translated
+     * @param from  first cue of the range
+     * @param to    cue after the last one
+     * @return {@code true} when every cue of the range was filled
+     * @throws IOException when the API cannot be reached or answers with an error
+     */
+    private static boolean translateViaApi(@NonNull final Track track,
+                                           final int from,
+                                           final int to) throws IOException {
+        final JSONArray segments = new JSONArray();
+        for (int i = from; i < to; i++) {
+            segments.put(track.cues().get(i).text);
+        }
+        final JSONObject request = new JSONObject();
+        try {
+            request.put("q", segments);
+            request.put("to", "th");
+        } catch (final JSONException e) {
+            throw new IOException("Could not build the translation request", e);
+        }
+
+        final HttpURLConnection connection = openConnection(track.apiBase(), "POST");
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        if (!track.apiToken().isEmpty()) {
+            connection.setRequestProperty("Authorization", "Bearer " + track.apiToken());
+        }
+        final byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
+        try {
+            connection.setFixedLengthStreamingMode(body.length);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body);
+            }
+            final int code = connection.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("Translation API answered with HTTP " + code);
+            }
+            try (InputStream input = connection.getInputStream()) {
+                return applyApiResponse(track.cues(), from, to, readStream(input));
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static boolean applyApiResponse(@NonNull final List<Cue> cues,
+                                            final int from,
+                                            final int to,
+                                            @NonNull final String payload) throws IOException {
+        try {
+            final JSONArray translations = new JSONObject(payload).optJSONArray("t");
+            if (translations == null || translations.length() != to - from) {
+                return false;
+            }
+            int filled = 0;
+            for (int i = 0; i < translations.length(); i++) {
+                final String value = translations.optString(i, "").trim();
+                if (value.isEmpty()) {
+                    continue;
+                }
+                cues.get(from + i).translated = SPACE_PATTERN.matcher(value).replaceAll(" ");
+                filled++;
+            }
+            return filled == translations.length();
+        } catch (final JSONException e) {
+            throw new IOException("Malformed translation API response", e);
+        }
+    }
+
     private static void translateRange(@NonNull final Track track,
                                        final int from,
                                        final int to) throws IOException {
+        if (!track.apiBase().isEmpty()) {
+            try {
+                if (translateViaApi(track, from, to)) {
+                    return;
+                }
+                Log.w(TAG, "Translation API returned an incomplete batch, using the fallback");
+            } catch (final IOException e) {
+                Log.w(TAG, "Translation API unavailable, using the fallback", e);
+            }
+        }
+
         final StringBuilder payload = new StringBuilder(BATCH_CHARS + 512);
         for (int i = from; i < to; i++) {
             payload.append("###").append(i).append("###\n")
@@ -529,11 +622,14 @@ public final class ThaiSubtitleService {
                 current = cue.copy();
                 continue;
             }
-            final boolean joinsBefore = cue.beginMs - current.endMs <= MERGE_GAP_MS;
+            // Rolling captions repeat the previous line and start before it ends. Merging those
+            // would duplicate the text and stack the blocks on screen, so only adjacent cues are
+            // joined and an overlap always starts a new block.
+            final boolean adjacent = Math.abs(cue.beginMs - current.endMs) <= MERGE_GAP_MS;
             final boolean fitsSpan = cue.endMs - current.beginMs <= MERGE_MAX_SPAN_MS;
             final boolean fitsText = current.text.length() + cue.text.length() + 1
                     <= MERGE_MAX_CHARS;
-            if (joinsBefore && fitsSpan && fitsText) {
+            if (adjacent && fitsSpan && fitsText) {
                 current.text = current.text + " " + cue.text;
                 current.end = cue.end;
                 current.endMs = cue.endMs;
@@ -690,10 +786,29 @@ public final class ThaiSubtitleService {
     private static final class Track {
         private final List<Cue> cues;
         private final Object writeLock = new Object();
-        private final AtomicBoolean dirty = new AtomicBoolean();
+        private volatile String apiBase = "";
+        private volatile String apiToken = "";
 
         private Track(@NonNull final List<Cue> cues) {
             this.cues = cues;
+        }
+
+        @NonNull
+        private String apiBase() {
+            return apiBase;
+        }
+
+        private void setApiBase(@NonNull final String value) {
+            apiBase = value;
+        }
+
+        @NonNull
+        private String apiToken() {
+            return apiToken;
+        }
+
+        private void setApiToken(@NonNull final String value) {
+            apiToken = value;
         }
 
         @NonNull

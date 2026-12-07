@@ -14,6 +14,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.provider.Settings;
 import android.view.Surface;
 import android.view.accessibility.CaptioningManager;
@@ -316,12 +317,29 @@ public final class PlayerHelper {
                 AdaptiveTrackSelection.DEFAULT_BANDWIDTH_FRACTION);
     }
 
+    /**
+     * The caption look YouTube uses: white letters on a soft black band.
+     *
+     * <p>This is what the player draws when the system caption style was never touched. If the
+     * viewer has configured a style of their own, that style wins instead.</p>
+     */
+    @NonNull
+    private static final CaptionStyleCompat YOUTUBE_CAPTION_STYLE = new CaptionStyleCompat(
+            Color.WHITE,
+            Color.argb(179, 0, 0, 0),
+            Color.TRANSPARENT,
+            CaptionStyleCompat.EDGE_TYPE_NONE,
+            Color.BLACK,
+            null);
+
     @NonNull
     public static CaptionStyleCompat getCaptionStyle(@NonNull final Context context) {
         final CaptioningManager captioningManager = ContextCompat.getSystemService(context,
                 CaptioningManager.class);
         if (captioningManager == null || !captioningManager.isEnabled()) {
-            return CaptionStyleCompat.DEFAULT;
+            // The system has no caption style of its own, so the player would draw bare white
+            // letters over the picture. This is the same band YouTube puts behind them.
+            return YOUTUBE_CAPTION_STYLE;
         }
 
         return CaptionStyleCompat.createFromCaptionStyle(captioningManager.getUserStyle());

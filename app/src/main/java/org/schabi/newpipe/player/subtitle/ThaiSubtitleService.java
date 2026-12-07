@@ -83,11 +83,17 @@ public final class ThaiSubtitleService {
     private static final int PARALLEL_REQUESTS = 4;
     private static final long JOB_TIMEOUT_SECONDS = 300;
     private static final int REQUEST_ATTEMPTS = 3;
+    private static final int API_ATTEMPTS = 3;
+    private static final int API_BACKOFF_MS = 1_200;
 
     /** Cues closer than this are merged so the translator sees whole sentences. */
     private static final long MERGE_GAP_MS = 400;
     private static final long MERGE_MAX_SPAN_MS = 7_000;
     private static final int MERGE_MAX_CHARS = 160;
+
+    /** How a finished sentence is laid out, in the shape YouTube uses. */
+    private static final int CAPTION_LINE_CHARS = 34;
+    private static final int CAPTION_MAX_LINES = 2;
 
     private static final Pattern CUE_PATTERN =
             Pattern.compile("<p\\b([^>]*)>(.*?)</p>", Pattern.DOTALL);
@@ -310,6 +316,35 @@ public final class ThaiSubtitleService {
     private static boolean translateViaApi(@NonNull final Track track,
                                            final int from,
                                            final int to) throws IOException {
+        if (track.apiUnavailable()) {
+            // One dead API for a 42 batch job means 42 three attempt stalls before every
+            // fallback. After it fails here it is skipped for the rest of the job.
+            return false;
+        }
+        final byte[] body = buildApiRequest(track, from, to);
+        IOException last = null;
+        for (int attempt = 1; attempt <= API_ATTEMPTS; attempt++) {
+            try {
+                return translateViaApiOnce(track, from, to, body);
+            } catch (final ApiRejection rejection) {
+                throw rejection;
+            } catch (final IOException error) {
+                last = error;
+                Log.w(TAG, "Translation API attempt " + attempt + " failed: "
+                        + error.getMessage());
+                if (attempt < API_ATTEMPTS) {
+                    sleepQuietly((long) API_BACKOFF_MS * attempt);
+                }
+            }
+        }
+        track.markApiUnavailable();
+        throw last == null ? new IOException("Translation API unavailable") : last;
+    }
+
+    @NonNull
+    private static byte[] buildApiRequest(@NonNull final Track track,
+                                          final int from,
+                                          final int to) throws IOException {
         final JSONArray segments = new JSONArray();
         for (int i = from; i < to; i++) {
             segments.put(track.cues().get(i).text);
@@ -321,14 +356,20 @@ public final class ThaiSubtitleService {
         } catch (final JSONException e) {
             throw new IOException("Could not build the translation request", e);
         }
+        return request.toString().getBytes(StandardCharsets.UTF_8);
+    }
 
+    private static boolean translateViaApiOnce(@NonNull final Track track,
+                                               final int from,
+                                               final int to,
+                                               @NonNull final byte[] body)
+            throws IOException {
         final HttpURLConnection connection = openConnection(track.apiBase(), "POST");
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         if (!track.apiToken().isEmpty()) {
             connection.setRequestProperty("Authorization", "Bearer " + track.apiToken());
         }
-        final byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
         try {
             connection.setFixedLengthStreamingMode(body.length);
             try (OutputStream output = connection.getOutputStream()) {
@@ -336,13 +377,36 @@ public final class ThaiSubtitleService {
             }
             final int code = connection.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
-                throw new IOException("Translation API answered with HTTP " + code);
+                // A cold host answers 502 through its proxy; a 4xx means the request itself is
+                // wrong and repeating it would only waste the viewer's time.
+                final String reason = "Translation API answered with HTTP " + code;
+                if (code >= 400 && code < 500 && code != 408 && code != 429) {
+                    throw new ApiRejection(reason);
+                }
+                throw new IOException(reason);
             }
             try (InputStream input = connection.getInputStream()) {
                 return applyApiResponse(track.cues(), from, to, readStream(input));
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private static void sleepQuietly(final long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** A request the API will never accept, so retrying it is pointless. */
+    private static final class ApiRejection extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        private ApiRejection(@NonNull final String message) {
+            super(message);
         }
     }
 
@@ -674,6 +738,18 @@ public final class ThaiSubtitleService {
         return total;
     }
 
+    /**
+     * Builds the caption file the player reads.
+     *
+     * <p>The translator works on whole sentences because that is what makes the Thai read like
+     * Thai, but a sentence is not a caption. YouTube shows captions as one or two short centred
+     * lines that change on the beat, so the finished sentence is cut into the same shape here and
+     * the time it occupied is shared between the pieces by length.</p>
+     *
+     * @param cues           the translated cues, in order
+     * @param onlyTranslated when {@code true}, cues without Thai are left out
+     * @return a TTML document
+     */
     @NonNull
     private static String buildTtml(@NonNull final List<Cue> cues,
                                     final boolean onlyTranslated) {
@@ -681,22 +757,142 @@ public final class ThaiSubtitleService {
         out.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
                 .append("<tt xmlns=\"http://www.w3.org/ns/ttml\" ")
                 .append("xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"th\">\n")
-                .append("<head><styling><style xml:id=\"s1\" tts:textAlign=\"center\"/>")
+                .append("<head><styling><style xml:id=\"caption\" tts:textAlign=\"center\" ")
+                .append("tts:fontFamily=\"sansSerif\"/>")
                 .append("</styling></head>\n")
-                .append("<body><div>\n");
+                .append("<body style=\"caption\"><div>\n");
         for (final Cue cue : cues) {
             final boolean translated = !cue.translated.isEmpty();
             if (onlyTranslated && !translated) {
                 continue;
             }
             // An untranslated cue keeps the English line so the viewer never loses the sentence.
-            out.append("<p begin=\"").append(cue.begin)
-                    .append("\" end=\"").append(cue.end)
-                    .append("\">").append(escape(translated ? cue.translated : cue.text))
-                    .append("</p>\n");
+            appendCaption(out, cue, translated ? cue.translated : cue.text);
         }
         out.append("</div></body></tt>\n");
         return out.toString();
+    }
+
+    /**
+     * Writes one translated sentence as the caption blocks it will be shown in.
+     *
+     * @param out  the document being built
+     * @param cue  the cue that carries the sentence and its timing
+     * @param text the sentence to show, already in the target language
+     */
+    private static void appendCaption(@NonNull final StringBuilder out,
+                                      @NonNull final Cue cue,
+                                      @NonNull final String text) {
+        final List<String> blocks = splitForDisplay(text);
+        final long span = Math.max(cue.endMs, cue.beginMs + 1) - cue.beginMs;
+        long total = 0;
+        for (final String block : blocks) {
+            total += Math.max(1, block.length());
+        }
+        long from = cue.beginMs;
+        long consumed = 0;
+        for (int i = 0; i < blocks.size(); i++) {
+            final String block = blocks.get(i);
+            consumed += Math.max(1, block.length());
+            final long to = i == blocks.size() - 1
+                    ? cue.beginMs + span
+                    : cue.beginMs + span * consumed / total;
+            if (to > from) {
+                out.append("<p begin=\"").append(formatTime(from))
+                        .append("\" end=\"").append(formatTime(to))
+                        .append("\">")
+                        .append(escape(block).replace("\n", "<br/>"))
+                        .append("</p>\n");
+            }
+            from = to;
+        }
+    }
+
+    /**
+     * Cuts a sentence into caption blocks of at most {@link #CAPTION_MAX_LINES} lines.
+     *
+     * @param text the sentence to cut
+     * @return the blocks, each with explicit line breaks, in reading order
+     */
+    @NonNull
+    private static List<String> splitForDisplay(@NonNull final String text) {
+        final List<String> lines = wrapLines(text);
+        final List<String> blocks = new ArrayList<>((lines.size() + 1) / CAPTION_MAX_LINES);
+        for (int i = 0; i < lines.size(); i += CAPTION_MAX_LINES) {
+            final int stop = Math.min(lines.size(), i + CAPTION_MAX_LINES);
+            final StringBuilder block = new StringBuilder();
+            for (int line = i; line < stop; line++) {
+                if (line > i) {
+                    block.append('\n');
+                }
+                block.append(lines.get(line));
+            }
+            blocks.add(block.toString());
+        }
+        return blocks;
+    }
+
+    /**
+     * Breaks a sentence into lines no longer than {@link #CAPTION_LINE_CHARS}.
+     *
+     * <p>Thai does not separate words with spaces, so a line break mostly lands wherever the
+     * limit falls. It is moved back off a combining mark, because a vowel or tone mark has to
+     * stay with the character it belongs to or the line renders as a row of stray signs.</p>
+     *
+     * @param text the sentence to break
+     * @return the lines, in reading order
+     */
+    @NonNull
+    private static List<String> wrapLines(@NonNull final String text) {
+        final String flat = SPACE_PATTERN.matcher(text).replaceAll(" ").trim();
+        final List<String> lines = new ArrayList<>();
+        int start = 0;
+        while (start < flat.length()) {
+            if (flat.length() - start <= CAPTION_LINE_CHARS) {
+                lines.add(flat.substring(start));
+                break;
+            }
+            final int limit = start + CAPTION_LINE_CHARS;
+            int cut = flat.lastIndexOf(' ', limit);
+            if (cut <= start + CAPTION_LINE_CHARS / 2) {
+                cut = limit;
+            }
+            while (cut > start + 1 && isThaiMark(flat.charAt(cut))) {
+                cut--;
+            }
+            final String line = flat.substring(start, cut).trim();
+            if (!line.isEmpty()) {
+                lines.add(line);
+            }
+            start = cut;
+            while (start < flat.length() && flat.charAt(start) == ' ') {
+                start++;
+            }
+        }
+        return lines;
+    }
+
+    /**
+     * Tells whether a character has to stay attached to the one before it.
+     *
+     * @param character the character to test
+     * @return {@code true} for a Thai vowel, tone mark or repetition mark
+     */
+    private static boolean isThaiMark(final char character) {
+        return character == '\u0e31'
+                || (character >= '\u0e34' && character <= '\u0e3a')
+                || (character >= '\u0e47' && character <= '\u0e4e')
+                || character == '\u0e46';
+    }
+
+    @NonNull
+    private static String formatTime(final long millis) {
+        final long total = Math.max(0, millis);
+        return String.format(Locale.US, "%02d:%02d:%02d.%03d",
+                total / 3_600_000L,
+                total / 60_000L % 60,
+                total / 1_000L % 60,
+                total % 1_000L);
     }
 
     @NonNull
@@ -787,6 +983,7 @@ public final class ThaiSubtitleService {
         private final List<Cue> cues;
         private final Object writeLock = new Object();
         private volatile String apiBase = "";
+        private volatile boolean apiUnavailable;
         private volatile String apiToken = "";
 
         private Track(@NonNull final List<Cue> cues) {
@@ -809,6 +1006,14 @@ public final class ThaiSubtitleService {
 
         private void setApiToken(@NonNull final String value) {
             apiToken = value;
+        }
+
+        private boolean apiUnavailable() {
+            return apiUnavailable;
+        }
+
+        private void markApiUnavailable() {
+            apiUnavailable = true;
         }
 
         @NonNull

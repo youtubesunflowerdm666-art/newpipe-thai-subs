@@ -6,6 +6,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.preference.PreferenceManager;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.schabi.newpipe.error.ReCaptchaActivity;
 import org.schabi.newpipe.extractor.downloader.Downloader;
@@ -18,9 +19,12 @@ import org.schabi.newpipe.util.InfoCache;
 import org.schabi.newpipe.util.potoken.PoTokenProviderImpl;
 
 import java.io.IOException;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -46,6 +50,8 @@ public final class DownloaderImpl extends Downloader {
     private static final String YOUTUBEI_PLAYER_PATH = "/youtubei/v1/player";
     private static final String WEB_PLAYER_URL =
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+    private static final String GAPIS_PLAYER_URL =
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
     private static final String ANDROID_VR_CLIENT_VERSION = "1.65.10";
     private static final String ANDROID_VR_USER_AGENT =
             "com.google.android.apps.youtube.vr.oculus/1.65.10 "
@@ -190,9 +196,9 @@ public final class DownloaderImpl extends Downloader {
 
             if (response.code() == 200
                     && url.contains(YOUTUBEI_PLAYER_PATH)
-                    && dataToSend != null
-                    && new String(dataToSend, StandardCharsets.UTF_8).contains("VISIONOS")) {
-                responseBodyToReturn = retryBlockedYouTubePlayer(responseBodyToReturn);
+                    && dataToSend != null) {
+                responseBodyToReturn = retryBlockedYouTubePlayer(
+                        url, headers, dataToSend, responseBodyToReturn);
             }
 
             final String latestUrl = response.request().url().toString();
@@ -210,16 +216,52 @@ public final class DownloaderImpl extends Downloader {
      * answers with a "Sign in to confirm you're not a bot" (or UNPLAYABLE) error on flagged IPs.
      * Retry the same player request with other clients before giving up.
      */
-    private String retryBlockedYouTubePlayer(@NonNull final String originalBody) {
+    private String retryBlockedYouTubePlayer(@NonNull final String url,
+                                             @NonNull final Map<String, List<String>> headers,
+                                             @NonNull final byte[] dataToSend,
+                                             @NonNull final String originalBody) {
         try {
-            final JSONObject root = new JSONObject(originalBody);
-            if (!needsPlayerFallback(root)) {
+            final JSONObject responseRoot = new JSONObject(originalBody);
+            if (!needsPlayerFallback(responseRoot)) {
                 return originalBody;
             }
 
-            String fallbackBody = tryAndroidVrPlayer(root);
+            final JSONObject requestRoot = new JSONObject(
+                    new String(dataToSend, StandardCharsets.UTF_8));
+            String videoId = requestRoot.optString("videoId", "");
+            if (videoId.isEmpty()) {
+                videoId = queryParam(url, "id");
+            }
+            if (videoId.isEmpty()) {
+                final JSONObject videoDetails = responseRoot.optJSONObject("videoDetails");
+                if (videoDetails != null) {
+                    videoId = videoDetails.optString("videoId", "");
+                }
+            }
+            if (videoId.isEmpty()) {
+                return originalBody;
+            }
+            requestRoot.put("videoId", videoId);
+
+            PoTokenResult poTokenResult = null;
+            try {
+                poTokenResult = PoTokenProviderImpl.INSTANCE.getWebClientPoToken(videoId);
+            } catch (final Throwable ignored) {
+                // no PoToken available, rely on the other fallbacks
+            }
+
+            String visitorData = getRequestVisitorData(requestRoot);
+            if (visitorData.isEmpty() && poTokenResult != null
+                    && poTokenResult.visitorData != null) {
+                visitorData = poTokenResult.visitorData;
+            }
+
+            String fallbackBody = tryAndroidVrPlayer(requestRoot, visitorData);
             if (fallbackBody == null) {
-                fallbackBody = tryWebPlayer(root);
+                fallbackBody = tryWebPlayer(requestRoot, videoId, visitorData, poTokenResult);
+            }
+            if (fallbackBody == null) {
+                fallbackBody = retryOriginalPlayer(url, headers, dataToSend);
             }
             return fallbackBody != null ? fallbackBody : originalBody;
         } catch (final Throwable ignored) {
@@ -240,38 +282,89 @@ public final class DownloaderImpl extends Downloader {
         return "UNPLAYABLE".equalsIgnoreCase(status) || "ERROR".equalsIgnoreCase(status);
     }
 
-    private static boolean isUsableFallbackResponse(@NonNull final String responseBody)
-            throws Exception {
-        final JSONObject root = new JSONObject(responseBody);
-        final JSONObject playabilityStatus = root.optJSONObject("playabilityStatus");
-        if (playabilityStatus == null
-                || !"OK".equalsIgnoreCase(playabilityStatus.optString("status", ""))) {
+    private static boolean isUsableFallbackResponse(@NonNull final String responseBody) {
+        try {
+            final JSONObject root = new JSONObject(responseBody);
+            final JSONObject playabilityStatus = root.optJSONObject("playabilityStatus");
+            if (playabilityStatus == null
+                    || !"OK".equalsIgnoreCase(playabilityStatus.optString("status", ""))) {
+                return false;
+            }
+            final JSONObject videoDetails = root.optJSONObject("videoDetails");
+            if (videoDetails == null || videoDetails.optString("videoId", "").isEmpty()) {
+                return false;
+            }
+            final JSONObject streamingData = root.optJSONObject("streamingData");
+            if (streamingData == null) {
+                return false;
+            }
+            return hasPlayableFormats(streamingData.optJSONArray("formats"))
+                    || hasPlayableFormats(streamingData.optJSONArray("adaptiveFormats"))
+                    || !streamingData.optString("hlsManifestUrl", "").isEmpty();
+        } catch (final Throwable ignored) {
             return false;
         }
-        final JSONObject videoDetails = root.optJSONObject("videoDetails");
-        if (videoDetails == null || videoDetails.optString("videoId", "").isEmpty()) {
-            return false;
-        }
-        final JSONObject streamingData = root.optJSONObject("streamingData");
-        if (streamingData == null) {
-            return false;
-        }
-        return hasItems(streamingData.optJSONArray("formats"))
-                || hasItems(streamingData.optJSONArray("adaptiveFormats"))
-                || streamingData.has("hlsManifestUrl");
     }
 
-    private static boolean hasItems(@Nullable final org.json.JSONArray array) {
-        return array != null && array.length() > 0;
+    private static boolean hasPlayableFormats(@Nullable final JSONArray formats) {
+        if (formats == null) {
+            return false;
+        }
+        for (int i = 0; i < formats.length(); i++) {
+            final JSONObject format = formats.optJSONObject(i);
+            if (format == null) {
+                continue;
+            }
+            if (!format.optString("url", "").isEmpty()
+                    || !format.optString("signatureCipher", "").isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String getRequestVisitorData(@NonNull final JSONObject requestRoot) {
+        final JSONObject context = requestRoot.optJSONObject("context");
+        if (context == null) {
+            return "";
+        }
+        final JSONObject client = context.optJSONObject("client");
+        if (client == null) {
+            return "";
+        }
+        return client.optString("visitorData", "");
+    }
+
+    private static String queryParam(@NonNull final String url, @NonNull final String name) {
+        final int queryStart = url.indexOf('?');
+        if (queryStart < 0) {
+            return "";
+        }
+        for (final String pair : url.substring(queryStart + 1).split("&")) {
+            final int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            if (name.equals(pair.substring(0, eq))) {
+                try {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                } catch (final Exception ignored) {
+                    return pair.substring(eq + 1);
+                }
+            }
+        }
+        return "";
     }
 
     @Nullable
-    private String tryAndroidVrPlayer(@NonNull final JSONObject originalRoot) {
+    private String tryAndroidVrPlayer(@NonNull final JSONObject requestRoot,
+                                      @NonNull final String visitorData) {
         try {
-            final JSONObject root = new JSONObject(originalRoot.toString());
-            final JSONObject context = root.optJSONObject("context");
+            final JSONObject root = new JSONObject(requestRoot.toString());
+            JSONObject context = root.optJSONObject("context");
             if (context == null) {
-                return null;
+                context = new JSONObject();
+                root.put("context", context);
             }
             final JSONObject originalClient = context.optJSONObject("client");
             final JSONObject client = new JSONObject();
@@ -282,9 +375,13 @@ public final class DownloaderImpl extends Downloader {
             client.put("osName", "Android");
             client.put("osVersion", "12L");
             client.put("androidSdkVersion", 32);
+            client.put("userAgent", ANDROID_VR_USER_AGENT);
             copyClientField(originalClient, client, "hl");
             copyClientField(originalClient, client, "gl");
-            copyClientField(originalClient, client, "visitorData");
+            copyClientField(originalClient, client, "utcOffsetMinutes");
+            if (!visitorData.isEmpty()) {
+                client.put("visitorData", visitorData);
+            }
             context.put("client", client);
 
             final Map<String, String> headers = new HashMap<>();
@@ -292,9 +389,16 @@ public final class DownloaderImpl extends Downloader {
             headers.put("X-YouTube-Client-Name", "28");
             headers.put("X-YouTube-Client-Version", ANDROID_VR_CLIENT_VERSION);
             headers.put("X-Goog-Api-Format-Version", "2");
+            if (!visitorData.isEmpty()) {
+                headers.put("X-Goog-Visitor-Id", visitorData);
+            }
 
-            final String responseBody = executePlayerJsonPost(
-                    WEB_PLAYER_URL, headers, root.toString());
+            final String body = root.toString();
+            String responseBody = executePlayerJsonPost(WEB_PLAYER_URL, headers, body);
+            if (responseBody != null && isUsableFallbackResponse(responseBody)) {
+                return responseBody;
+            }
+            responseBody = executePlayerJsonPost(GAPIS_PLAYER_URL, headers, body);
             if (responseBody != null && isUsableFallbackResponse(responseBody)) {
                 return responseBody;
             }
@@ -305,19 +409,16 @@ public final class DownloaderImpl extends Downloader {
     }
 
     @Nullable
-    private String tryWebPlayer(@NonNull final JSONObject originalRoot) {
+    private String tryWebPlayer(@NonNull final JSONObject requestRoot,
+                                @NonNull final String videoId,
+                                @NonNull final String visitorData,
+                                @Nullable final PoTokenResult poTokenResult) {
         try {
-            final String videoId = originalRoot.optString("videoId", "");
-            if (videoId.isEmpty()) {
-                return null;
-            }
-            final PoTokenResult poTokenResult =
-                    PoTokenProviderImpl.INSTANCE.getWebClientPoToken(videoId);
             if (poTokenResult == null || poTokenResult.playerRequestPoToken == null) {
                 return null;
             }
 
-            final JSONObject originalContext = originalRoot.optJSONObject("context");
+            final JSONObject originalContext = requestRoot.optJSONObject("context");
             final JSONObject originalClient = originalContext == null
                     ? null : originalContext.optJSONObject("client");
             final String clientVersion = YoutubeParsingHelper.getClientVersion();
@@ -328,8 +429,11 @@ public final class DownloaderImpl extends Downloader {
             client.put("clientScreen", "WATCH");
             copyClientField(originalClient, client, "hl");
             copyClientField(originalClient, client, "gl");
-            if (poTokenResult.visitorData != null) {
-                client.put("visitorData", poTokenResult.visitorData);
+            copyClientField(originalClient, client, "utcOffsetMinutes");
+            final String webVisitorData = poTokenResult.visitorData != null
+                    ? poTokenResult.visitorData : visitorData;
+            if (!webVisitorData.isEmpty()) {
+                client.put("visitorData", webVisitorData);
             }
             final JSONObject context = new JSONObject();
             context.put("client", client);
@@ -341,8 +445,8 @@ public final class DownloaderImpl extends Downloader {
             body.put("videoId", videoId);
             body.put("contentCheckOk", true);
             body.put("racyCheckOk", true);
-            if (originalRoot.has("cpn")) {
-                body.put("cpn", originalRoot.optString("cpn"));
+            if (requestRoot.has("cpn")) {
+                body.put("cpn", requestRoot.optString("cpn"));
             }
             body.put("serviceIntegrityDimensions",
                     new JSONObject().put("poToken", poTokenResult.playerRequestPoToken));
@@ -358,17 +462,124 @@ public final class DownloaderImpl extends Downloader {
             headers.put("User-Agent", USER_AGENT);
             headers.put("X-YouTube-Client-Name", "1");
             headers.put("X-YouTube-Client-Version", clientVersion);
-            if (poTokenResult.visitorData != null) {
-                headers.put("X-Goog-Visitor-Id", poTokenResult.visitorData);
+            if (!webVisitorData.isEmpty()) {
+                headers.put("X-Goog-Visitor-Id", webVisitorData);
             }
 
             final String responseBody = executePlayerJsonPost(
                     WEB_PLAYER_URL, headers, body.toString());
             if (responseBody != null && isUsableFallbackResponse(responseBody)) {
-                return responseBody;
+                return appendPotToStreamingData(responseBody, poTokenResult.streamingDataPoToken);
             }
         } catch (final Throwable ignored) {
             // no usable fallback
+        }
+        return null;
+    }
+
+    @NonNull
+    private static String appendPotToStreamingData(@NonNull final String responseBody,
+                                                   @Nullable final String streamingPot) {
+        if (streamingPot == null || streamingPot.isEmpty()) {
+            return responseBody;
+        }
+        try {
+            final JSONObject root = new JSONObject(responseBody);
+            final JSONObject streamingData = root.optJSONObject("streamingData");
+            if (streamingData == null) {
+                return responseBody;
+            }
+            appendPotToFormats(streamingData.optJSONArray("formats"), streamingPot);
+            appendPotToFormats(streamingData.optJSONArray("adaptiveFormats"), streamingPot);
+            return root.toString();
+        } catch (final Throwable ignored) {
+            return responseBody;
+        }
+    }
+
+    private static void appendPotToFormats(@Nullable final JSONArray formats,
+                                           @NonNull final String pot) throws Exception {
+        if (formats == null) {
+            return;
+        }
+        for (int i = 0; i < formats.length(); i++) {
+            final JSONObject format = formats.optJSONObject(i);
+            if (format == null) {
+                continue;
+            }
+            final String formatUrl = format.optString("url", "");
+            if (!formatUrl.isEmpty()) {
+                format.put("url", appendPotParam(formatUrl, pot));
+            }
+            final String cipher = format.optString("signatureCipher", "");
+            if (!cipher.isEmpty()) {
+                format.put("signatureCipher", appendPotToSignatureCipher(cipher, pot));
+            }
+        }
+    }
+
+    private static String appendPotToSignatureCipher(@NonNull final String cipher,
+                                                     @NonNull final String pot) {
+        try {
+            final Map<String, String> params = new LinkedHashMap<>();
+            for (final String pair : cipher.split("&")) {
+                final int eq = pair.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                final String key = URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                final String value = URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                params.put(key, value);
+            }
+            final String cipherUrl = params.get("url");
+            if (cipherUrl == null) {
+                return cipher;
+            }
+            params.put("url", appendPotParam(cipherUrl, pot));
+            final StringBuilder sb = new StringBuilder();
+            for (final Map.Entry<String, String> entry : params.entrySet()) {
+                if (sb.length() > 0) {
+                    sb.append('&');
+                }
+                sb.append(URLEncoder.encode(entry.getKey(), "UTF-8"))
+                        .append('=')
+                        .append(URLEncoder.encode(entry.getValue(), "UTF-8"));
+            }
+            return sb.toString();
+        } catch (final Throwable ignored) {
+            return cipher;
+        }
+    }
+
+    private static String appendPotParam(@NonNull final String url, @NonNull final String pot) {
+        try {
+            return url + (url.contains("?") ? "&" : "?") + "pot="
+                    + URLEncoder.encode(pot, "UTF-8");
+        } catch (final Throwable ignored) {
+            return url;
+        }
+    }
+
+    @Nullable
+    private String retryOriginalPlayer(@NonNull final String url,
+                                       @NonNull final Map<String, List<String>> requestHeaders,
+                                       @NonNull final byte[] dataToSend) {
+        try {
+            Thread.sleep(1500);
+            final Map<String, String> headers = new HashMap<>();
+            for (final Map.Entry<String, List<String>> header : requestHeaders.entrySet()) {
+                if (header.getValue() != null && !header.getValue().isEmpty()) {
+                    headers.put(header.getKey(), header.getValue().get(0));
+                }
+            }
+            headers.put("Content-Type", "application/json");
+            final String responseBody = executePlayerJsonPost(
+                    url, headers, new String(dataToSend, StandardCharsets.UTF_8));
+            if (responseBody != null && isUsableFallbackResponse(responseBody)) {
+                return responseBody;
+            }
+        } catch (final Throwable ignored) {
+            // give up
         }
         return null;
     }

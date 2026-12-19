@@ -26,6 +26,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -90,6 +91,9 @@ public final class ThaiSubtitleService {
     private static final long MERGE_GAP_MS = 400;
     private static final long MERGE_MAX_SPAN_MS = 7_000;
     private static final int MERGE_MAX_CHARS = 160;
+
+    /** Bumped whenever the generated TTML changes shape, to retire old cached tracks. */
+    private static final String CAPTION_FORMAT = "words-v1";
 
     /** How a finished sentence is laid out, in the shape YouTube uses. */
     private static final int CAPTION_LINE_CHARS = 34;
@@ -784,7 +788,13 @@ public final class ThaiSubtitleService {
     }
 
     /**
-     * Writes one translated sentence as the caption blocks it will be shown in.
+     * Writes one translated sentence as the progressive caption cues it is shown in.
+     *
+     * <p>Every word boundary closes one cue, and that cue carries all the words spoken so far
+     * in the sentence. The viewer sees the caption build up a word at a time, and the cue
+     * times split the sentence span by how far into the text each word sits. Once the sentence
+     * outgrows two caption lines, the newest block of two lines is shown so the text rolls
+     * like the captions in the YouTube app.</p>
      *
      * @param out  the document being built
      * @param cue  the cue that carries the sentence and its timing
@@ -793,29 +803,75 @@ public final class ThaiSubtitleService {
     private static void appendCaption(@NonNull final StringBuilder out,
                                       @NonNull final Cue cue,
                                       @NonNull final String text) {
-        final List<String> blocks = splitForDisplay(text);
-        final long span = Math.max(cue.endMs, cue.beginMs + 1) - cue.beginMs;
-        long total = 0;
-        for (final String block : blocks) {
-            total += Math.max(1, block.length());
+        final List<Integer> ends = wordEnds(text);
+        if (ends.isEmpty()) {
+            return;
         }
+        final long span = Math.max(cue.endMs, cue.beginMs + 1) - cue.beginMs;
+        final int total = Math.max(1, ends.get(ends.size() - 1));
         long from = cue.beginMs;
-        long consumed = 0;
-        for (int i = 0; i < blocks.size(); i++) {
-            final String block = blocks.get(i);
-            consumed += Math.max(1, block.length());
-            final long to = i == blocks.size() - 1
+        for (int i = 0; i < ends.size(); i++) {
+            final int end = ends.get(i);
+            final long to = i == ends.size() - 1
                     ? cue.beginMs + span
-                    : cue.beginMs + span * consumed / total;
-            if (to > from) {
+                    : cue.beginMs + span * end / total;
+            if (to <= from) {
+                continue;
+            }
+            final String shown = captionAt(text, end);
+            if (!shown.isEmpty()) {
                 out.append("<p begin=\"").append(formatTime(from))
                         .append("\" end=\"").append(formatTime(to))
                         .append("\">")
-                        .append(escape(block).replace("\n", "<br/>"))
+                        .append(escape(shown).replace("\n", "<br/>"))
                         .append("</p>\n");
             }
             from = to;
         }
+    }
+
+    /**
+     * Returns the caption block shown when the sentence has been spoken up to {@code end}.
+     *
+     * @param text the whole sentence
+     * @param end  character offset in {@code text} of the last spoken word
+     * @return the newest block of at most {@link #CAPTION_MAX_LINES} lines
+     */
+    @NonNull
+    private static String captionAt(@NonNull final String text, final int end) {
+        final String prefix = SPACE_PATTERN.matcher(
+                text.substring(0, Math.min(end, text.length()))).replaceAll(" ").trim();
+        if (prefix.isEmpty()) {
+            return "";
+        }
+        final List<String> blocks = splitForDisplay(prefix);
+        return blocks.isEmpty() ? "" : blocks.get(blocks.size() - 1);
+    }
+
+    /**
+     * Locates the end of every word in a caption sentence.
+     *
+     * <p>Thai is written without spaces between words, so splitting on spaces would put the
+     * whole sentence on one step. {@link BreakIterator} segments Thai using the dictionary
+     * rules and still separates Latin words and punctuation at the right places.</p>
+     *
+     * @param text the caption sentence
+     * @return the end offset of every non-blank word, in reading order
+     */
+    @NonNull
+    private static List<Integer> wordEnds(@NonNull final String text) {
+        final BreakIterator breaker =
+                BreakIterator.getWordInstance(Locale.forLanguageTag("th-TH"));
+        breaker.setText(text);
+        final List<Integer> ends = new ArrayList<>();
+        int start = breaker.first();
+        for (int end = breaker.next(); end != BreakIterator.DONE;
+             start = end, end = breaker.next()) {
+            if (end > start && !text.substring(start, end).trim().isEmpty()) {
+                ends.add(end);
+            }
+        }
+        return ends;
     }
 
     /**
@@ -922,7 +978,7 @@ public final class ThaiSubtitleService {
         final String language = uri.getQueryParameter("lang");
         final String kind = uri.getQueryParameter("kind");
         final String raw = videoId + "|" + (language == null ? "" : language)
-                + "|" + (kind == null ? "" : kind);
+                + "|" + (kind == null ? "" : kind) + "|" + CAPTION_FORMAT;
         return sha1(raw).substring(0, 20);
     }
 

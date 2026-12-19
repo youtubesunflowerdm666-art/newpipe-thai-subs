@@ -93,7 +93,7 @@ public final class ThaiSubtitleService {
     private static final int MERGE_MAX_CHARS = 160;
 
     /** Bumped whenever the generated TTML changes shape, to retire old cached tracks. */
-    private static final String CAPTION_FORMAT = "words-v1";
+    private static final String CAPTION_FORMAT = "words-v2";
 
     /** How a finished sentence is laid out, in the shape YouTube uses. */
     private static final int CAPTION_LINE_CHARS = 34;
@@ -119,6 +119,12 @@ public final class ThaiSubtitleService {
                 thread.setDaemon(true);
                 return thread;
             });
+    /** Runs translation jobs off {@link #EXECUTOR}, which they block on while fanning out. */
+    private static final ExecutorService COORDINATOR = Executors.newCachedThreadPool(runnable -> {
+        final Thread thread = new Thread(runnable, "thai-subtitles-job");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private ThaiSubtitleService() {
     }
@@ -162,7 +168,7 @@ public final class ThaiSubtitleService {
                     Log.w(TAG, "Cached Thai subtitles unreadable, translating again", e);
                 }
             }
-            EXECUTOR.execute(() -> {
+            COORDINATOR.execute(() -> {
                 try {
                     future.complete(translate(context, key, englishUrl));
                 } catch (final Exception e) {
@@ -690,10 +696,10 @@ public final class ThaiSubtitleService {
                 current = cue.copy();
                 continue;
             }
-            // Rolling captions repeat the previous line and start before it ends. Merging those
-            // would duplicate the text and stack the blocks on screen, so only adjacent cues are
-            // joined and an overlap always starts a new block.
-            final boolean adjacent = Math.abs(cue.beginMs - current.endMs) <= MERGE_GAP_MS;
+            // Rolling captions repeat the previous line and start before it ends, so only
+            // cues that follow each other without overlap are joined into one sentence.
+            final boolean adjacent = cue.beginMs >= current.endMs
+                    && cue.beginMs - current.endMs <= MERGE_GAP_MS;
             final boolean fitsSpan = cue.endMs - current.beginMs <= MERGE_MAX_SPAN_MS;
             final boolean fitsText = current.text.length() + cue.text.length() + 1
                     <= MERGE_MAX_CHARS;
@@ -709,16 +715,8 @@ public final class ThaiSubtitleService {
         if (current != null) {
             merged.add(current);
         }
-        // YouTube never shows two caption blocks at once. Auto generated captions roll, so the
-        // next block often starts before the previous one ends; ending the earlier block at the
-        // moment the next one arrives keeps one caption on screen and drops the repeated tail.
-        for (int i = 1; i < merged.size(); i++) {
-            final Cue previous = merged.get(i - 1);
-            final Cue next = merged.get(i);
-            if (previous.endMs > next.beginMs) {
-                previous.endMs = Math.max(previous.beginMs + 1, next.beginMs - 1);
-            }
-        }
+        // Overlaps are kept on purpose: they are how YouTube's rolling captions work, where a
+        // line stays on screen while the next one is already being spoken.
         return merged;
     }
 
@@ -755,10 +753,11 @@ public final class ThaiSubtitleService {
     /**
      * Builds the caption file the player reads.
      *
-     * <p>The translator works on whole sentences because that is what makes the Thai read like
-     * Thai, but a sentence is not a caption. YouTube shows captions as one or two short centred
-     * lines that change on the beat, so the finished sentence is cut into the same shape here and
-     * the time it occupied is shared between the pieces by length.</p>
+     * <p>Auto generated tracks are rolling captions: every line is spoken during the time until
+     * the next line starts, but stays on screen until the line after that arrives. The output
+     * reproduces that: while a line is being spoken the finished line above it stays visible,
+     * and the new line builds up word by word underneath. Lines that do not roll are shown on
+     * their own for their exact own time.</p>
      *
      * @param cues           the translated cues, in order
      * @param onlyTranslated when {@code true}, cues without Thai are left out
@@ -775,56 +774,113 @@ public final class ThaiSubtitleService {
                 .append("tts:fontFamily=\"sansSerif\"/>")
                 .append("</styling></head>\n")
                 .append("<body style=\"caption\"><div>\n");
-        for (final Cue cue : cues) {
-            final boolean translated = !cue.translated.isEmpty();
-            if (onlyTranslated && !translated) {
+        final CueWriter writer = new CueWriter(out);
+        int previousIndex = -1;
+        for (int i = 0; i < cues.size(); i++) {
+            final Cue cue = cues.get(i);
+            if (onlyTranslated && cue.translated.isEmpty()) {
                 continue;
             }
-            // An untranslated cue keeps the English line so the viewer never loses the sentence.
-            appendCaption(out, cue, translated ? cue.translated : cue.text);
+            final Cue next = nextRenderedCue(cues, i + 1, onlyTranslated);
+            final Cue previous = previousIndex < 0 ? null : cues.get(previousIndex);
+            previousIndex = i;
+
+            final long start = cue.beginMs;
+            // A rolling line is spoken only until the next line starts; a plain line is spoken
+            // for its whole own time.
+            final long end = next == null ? cue.endMs : Math.min(cue.endMs, next.beginMs);
+            if (end <= start) {
+                continue;
+            }
+
+            final String upper;
+            final long upperUntil;
+            if (previous != null && previous.endMs > start) {
+                upper = singleLine(renderText(previous));
+                upperUntil = previous.endMs;
+            } else {
+                upper = null;
+                upperUntil = start;
+            }
+            appendReveal(writer, start, end, upper, upperUntil, renderText(cue));
         }
+        writer.flush();
         out.append("</div></body></tt>\n");
         return out.toString();
     }
 
+    @Nullable
+    private static Cue nextRenderedCue(@NonNull final List<Cue> cues,
+                                       final int fromIndex,
+                                       final boolean onlyTranslated) {
+        for (int i = fromIndex; i < cues.size(); i++) {
+            if (!onlyTranslated || !cues.get(i).translated.isEmpty()) {
+                return cues.get(i);
+            }
+        }
+        return null;
+    }
+
+    @NonNull
+    private static String renderText(@NonNull final Cue cue) {
+        return cue.translated.isEmpty() ? cue.text : cue.translated;
+    }
+
+    @NonNull
+    private static String singleLine(@NonNull final String text) {
+        return SPACE_PATTERN.matcher(text).replaceAll(" ").trim();
+    }
+
     /**
-     * Writes one translated sentence as the progressive caption cues it is shown in.
+     * Writes the cues that reveal one caption line word by word.
      *
-     * <p>Every word boundary closes one cue, and that cue carries all the words spoken so far
-     * in the sentence. The viewer sees the caption build up a word at a time, and the cue
-     * times split the sentence span by how far into the text each word sits. Once the sentence
-     * outgrows two caption lines, the newest block of two lines is shown so the text rolls
-     * like the captions in the YouTube app.</p>
+     * <p>Every word boundary closes one step and that step carries all the words spoken so far,
+     * so the line builds up as the voice speaks it. When {@code upper} is set the finished line
+     * above stays visible until {@code upperUntil}, which is the rolling two line caption
+     * YouTube shows. Once a line outgrows two caption rows only the newest block is shown.</p>
      *
-     * @param out  the document being built
-     * @param cue  the cue that carries the sentence and its timing
-     * @param text the sentence to show, already in the target language
+     * @param writer     destination for the finished cues
+     * @param startMs    when this line starts being spoken
+     * @param endMs      when this line stops being spoken
+     * @param upper      finished line shown above this one, or {@code null}
+     * @param upperUntil when that upper line leaves the screen
+     * @param text       the line to show, already in the target language
      */
-    private static void appendCaption(@NonNull final StringBuilder out,
-                                      @NonNull final Cue cue,
-                                      @NonNull final String text) {
+    private static void appendReveal(@NonNull final CueWriter writer,
+                                     final long startMs,
+                                     final long endMs,
+                                     @Nullable final String upper,
+                                     final long upperUntil,
+                                     @NonNull final String text) {
         final List<Integer> ends = wordEnds(text);
-        if (ends.isEmpty()) {
+        if (ends.isEmpty() || endMs <= startMs) {
             return;
         }
-        final long span = Math.max(cue.endMs, cue.beginMs + 1) - cue.beginMs;
+        final long span = endMs - startMs;
         final int total = Math.max(1, ends.get(ends.size() - 1));
-        long from = cue.beginMs;
+        long from = startMs;
         for (int i = 0; i < ends.size(); i++) {
             final int end = ends.get(i);
             final long to = i == ends.size() - 1
-                    ? cue.beginMs + span
-                    : cue.beginMs + span * end / total;
+                    ? endMs
+                    : startMs + span * end / total;
             if (to <= from) {
                 continue;
             }
-            final String shown = captionAt(text, end);
-            if (!shown.isEmpty()) {
-                out.append("<p begin=\"").append(formatTime(from))
-                        .append("\" end=\"").append(formatTime(to))
-                        .append("\">")
-                        .append(escape(shown).replace("\n", "<br/>"))
-                        .append("</p>\n");
+            if (upper != null && from < upperUntil) {
+                final long headTo = Math.min(to, upperUntil);
+                writer.add(from, headTo, upper + "\n" + lowerPrefix(text, end));
+                if (to > headTo) {
+                    final String block = captionAt(text, end);
+                    if (!block.isEmpty()) {
+                        writer.add(headTo, to, block);
+                    }
+                }
+            } else {
+                final String block = captionAt(text, end);
+                if (!block.isEmpty()) {
+                    writer.add(from, to, block);
+                }
             }
             from = to;
         }
@@ -839,13 +895,18 @@ public final class ThaiSubtitleService {
      */
     @NonNull
     private static String captionAt(@NonNull final String text, final int end) {
-        final String prefix = SPACE_PATTERN.matcher(
-                text.substring(0, Math.min(end, text.length()))).replaceAll(" ").trim();
+        final String prefix = lowerPrefix(text, end);
         if (prefix.isEmpty()) {
             return "";
         }
         final List<String> blocks = splitForDisplay(prefix);
         return blocks.isEmpty() ? "" : blocks.get(blocks.size() - 1);
+    }
+
+    @NonNull
+    private static String lowerPrefix(@NonNull final String text, final int end) {
+        return SPACE_PATTERN.matcher(
+                text.substring(0, Math.min(end, text.length()))).replaceAll(" ").trim();
     }
 
     /**
@@ -1153,6 +1214,47 @@ public final class ThaiSubtitleService {
         @NonNull
         private byte[] toTtml() {
             return buildTtml(cues, false).getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Collects the timed caption blocks and writes them out as {@code <p>} elements. */
+    private static final class CueWriter {
+        private final StringBuilder out;
+        private long from = -1;
+        private long to = -1;
+        @Nullable
+        private String shown;
+
+        private CueWriter(@NonNull final StringBuilder out) {
+            this.out = out;
+        }
+
+        private void add(final long start, final long end, @NonNull final String text) {
+            if (end <= start || text.isEmpty()) {
+                return;
+            }
+            if (text.equals(shown) && start <= to) {
+                to = Math.max(to, end);
+                return;
+            }
+            flush();
+            from = start;
+            to = end;
+            shown = text;
+        }
+
+        private void flush() {
+            if (shown == null) {
+                return;
+            }
+            out.append("<p begin=\"").append(formatTime(from))
+                    .append("\" end=\"").append(formatTime(to))
+                    .append("\">")
+                    .append(escape(shown).replace("\n", "<br/>"))
+                    .append("</p>\n");
+            shown = null;
+            from = -1;
+            to = -1;
         }
     }
 

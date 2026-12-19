@@ -483,7 +483,7 @@
     <string name="caption_translated_thai">Thai (translated from English)</string>
     <!-- Base URL of the Thai subtitle translation service; empty falls back to talking to the
          translation endpoints directly from the device. -->
-    <string name="thai_subs_api_endpoint" translatable="false">https://apioubycy.wispbyte.app/translate</string>
+    <string name="thai_subs_api_endpoint" translatable="false">https://up8ktest43995.15.235.142.130.sslip.io/translate</string>
     <string name="thai_subs_api_token" translatable="false"></string>
     <!-- YouTube-style bottom navigation -->
     <string name="nav_home">Home</string>

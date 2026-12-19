@@ -1,16 +1,79 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- YouTube -->
-    <style name="LightTheme.YouTube" parent="LightTheme" tools:keep="@style/LightTheme_YouTube">
-        <item name="colorPrimaryDark">@color/light_youtube_primary_color</item>
+    <!-- YouTube: always the dark YouTube Mobile palette, whatever the day/night setting -->
+    <style name="LightTheme.YouTube" parent="DarkTheme" tools:keep="@style/LightTheme_YouTube">
+        <item name="colorPrimary">@color/youtube_dark_background</item>
+        <item name="colorPrimaryDark">@color/youtube_dark_background</item>
+        <item name="colorAccent">@color/youtube_red</item>
+        <item name="android:windowBackground">@color/youtube_dark_background</item>
+        <item name="windowBackground">@color/youtube_dark_background</item>
+        <item name="android:colorBackground">@color/youtube_dark_background</item>
+        <item name="android:statusBarColor">@color/youtube_dark_background</item>
+        <item name="android:navigationBarColor">@color/youtube_dark_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="actionColor">@color/white</item>
+        <item name="toolbarSearchColor">@color/white</item>
+        <item name="android:textColorPrimary">@color/white</item>
+        <item name="android:textColorSecondary">@color/youtube_text_secondary</item>
+        <item name="android:textColorHint">@color/youtube_text_secondary</item>
+        <item name="colorControlNormal">@color/white</item>
+        <item name="colorControlActivated">@color/youtube_red</item>
+        <item name="colorControlHighlight">@color/youtube_ripple</item>
+        <item name="separator_color">@color/youtube_separator</item>
+        <item name="contrast_background_color">@color/youtube_dark_surface</item>
+        <item name="card_item_background_color">@color/youtube_dark_elevated</item>
+        <item name="card_item_contrast_color">@color/youtube_dark_surface</item>
+        <item name="border_color">@color/youtube_separator</item>
     </style>
 
     <style name="DarkTheme.YouTube" parent="DarkTheme" tools:keep="@style/DarkTheme_YouTube">
-        <item name="colorPrimaryDark">@color/dark_youtube_primary_color</item>
+        <item name="colorPrimary">@color/youtube_dark_background</item>
+        <item name="colorPrimaryDark">@color/youtube_dark_background</item>
+        <item name="colorAccent">@color/youtube_red</item>
+        <item name="android:windowBackground">@color/youtube_dark_background</item>
+        <item name="windowBackground">@color/youtube_dark_background</item>
+        <item name="android:colorBackground">@color/youtube_dark_background</item>
+        <item name="android:statusBarColor">@color/youtube_dark_background</item>
+        <item name="android:navigationBarColor">@color/youtube_dark_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="actionColor">@color/white</item>
+        <item name="toolbarSearchColor">@color/white</item>
+        <item name="android:textColorPrimary">@color/white</item>
+        <item name="android:textColorSecondary">@color/youtube_text_secondary</item>
+        <item name="android:textColorHint">@color/youtube_text_secondary</item>
+        <item name="colorControlNormal">@color/white</item>
+        <item name="colorControlActivated">@color/youtube_red</item>
+        <item name="colorControlHighlight">@color/youtube_ripple</item>
+        <item name="separator_color">@color/youtube_separator</item>
+        <item name="contrast_background_color">@color/youtube_dark_surface</item>
+        <item name="card_item_background_color">@color/youtube_dark_elevated</item>
+        <item name="card_item_contrast_color">@color/youtube_dark_surface</item>
+        <item name="border_color">@color/youtube_separator</item>
     </style>
 
-    <style name="BlackTheme.YouTube" parent="BlackTheme" tools:keep="@style/BlackTheme_YouTube">
-        <item name="colorPrimaryDark">@color/dark_youtube_primary_color</item>
+    <style name="BlackTheme.YouTube" parent="DarkTheme" tools:keep="@style/BlackTheme_YouTube">
+        <item name="colorPrimary">@color/youtube_dark_background</item>
+        <item name="colorPrimaryDark">@color/youtube_dark_background</item>
+        <item name="colorAccent">@color/youtube_red</item>
+        <item name="android:windowBackground">@color/youtube_dark_background</item>
+        <item name="windowBackground">@color/youtube_dark_background</item>
+        <item name="android:colorBackground">@color/youtube_dark_background</item>
+        <item name="android:statusBarColor">@color/youtube_dark_background</item>
+        <item name="android:navigationBarColor">@color/youtube_dark_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="actionColor">@color/white</item>
+        <item name="toolbarSearchColor">@color/white</item>
+        <item name="android:textColorPrimary">@color/white</item>
+        <item name="android:textColorSecondary">@color/youtube_text_secondary</item>
+        <item name="android:textColorHint">@color/youtube_text_secondary</item>
+        <item name="colorControlNormal">@color/white</item>
+        <item name="colorControlActivated">@color/youtube_red</item>
+        <item name="colorControlHighlight">@color/youtube_ripple</item>
+        <item name="separator_color">@color/youtube_separator</item>
+        <item name="contrast_background_color">@color/youtube_dark_surface</item>
+        <item name="card_item_background_color">@color/youtube_dark_elevated</item>
+        <item name="card_item_contrast_color">@color/youtube_dark_surface</item>
+        <item name="border_color">@color/youtube_separator</item>
     </style>
 
     <!-- SoundCloud -->

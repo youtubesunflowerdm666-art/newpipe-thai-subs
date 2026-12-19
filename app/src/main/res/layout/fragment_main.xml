@@ -11,11 +11,18 @@
         android:layout_height="wrap_content"
         android:layout_alignParentTop="true"
         android:background="?attr/colorPrimary"
-        app:tabRippleColor="@color/white"
-        app:tabIconTint="@color/white"
-        app:tabIndicatorColor="@color/white"
+        android:paddingTop="2dp"
+        android:paddingBottom="4dp"
+        app:tabBackground="@drawable/tab_chip_background"
         app:tabGravity="fill"
-        app:tabMinWidth="60dp" />
+        app:tabIconTint="@color/white"
+        app:tabIndicatorHeight="0dp"
+        app:tabMode="fixed"
+        app:tabPaddingBottom="8dp"
+        app:tabPaddingEnd="10dp"
+        app:tabPaddingStart="10dp"
+        app:tabPaddingTop="8dp"
+        app:tabRippleColor="@android:color/transparent" />
 
     <androidx.viewpager.widget.ViewPager
         android:id="@+id/pager"

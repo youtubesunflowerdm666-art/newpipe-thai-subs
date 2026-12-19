@@ -84,4 +84,13 @@
 
     <color name="black">#000</color>
 
+    <!-- YouTube Mobile palette -->
+    <color name="youtube_dark_background">#0F0F0F</color>
+    <color name="youtube_dark_elevated">#1F1F1F</color>
+    <color name="youtube_dark_surface">#272727</color>
+    <color name="youtube_text_secondary">#AAAAAA</color>
+    <color name="youtube_separator">#303030</color>
+    <color name="youtube_red">#FF0000</color>
+    <color name="youtube_ripple">#33FFFFFF</color>
+
 </resources>

@@ -7,4 +7,6 @@
     android:layout_gravity="start"
     android:background="?android:attr/windowBackground"
     android:orientation="vertical"
-    app:headerLayout="@layout/drawer_header" />
+    app:headerLayout="@layout/drawer_header"
+    app:itemIconTint="?android:attr/textColorPrimary"
+    app:itemTextColor="?android:attr/textColorPrimary" />

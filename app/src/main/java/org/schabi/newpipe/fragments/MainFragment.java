@@ -21,10 +21,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.RelativeLayout;
 
-import androidx.annotation.ColorInt;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.ActionBar;
+import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentStatePagerAdapterMenuWorkaround;
@@ -248,12 +248,20 @@ public class MainFragment extends BaseFragment implements TabLayout.OnTabSelecte
         tabLayout.setBackgroundColor(ThemeHelper.resolveColorFromAttr(requireContext(),
                 bottom ? android.R.attr.windowBackground : R.attr.colorPrimary));
 
-        @ColorInt final int iconColor = bottom
-                ? ThemeHelper.resolveColorFromAttr(requireContext(), android.R.attr.colorAccent)
-                : Color.WHITE;
-        tabLayout.setTabRippleColor(ColorStateList.valueOf(iconColor).withAlpha(32));
-        tabLayout.setTabIconTint(ColorStateList.valueOf(iconColor));
-        tabLayout.setSelectedTabIndicatorColor(iconColor);
+        // Tab chips are white when selected and dark grey otherwise, so the icon flips with
+        // the chip instead of following the old single-colour tint.
+        tabLayout.setTabRippleColor(ColorStateList.valueOf(Color.WHITE).withAlpha(32));
+        tabLayout.setTabIconTint(new ColorStateList(
+                new int[][] {
+                        new int[]{android.R.attr.state_selected},
+                        new int[]{}
+                },
+                new int[]{
+                        ContextCompat.getColor(requireContext(),
+                                R.color.youtube_dark_background),
+                        Color.WHITE
+                }));
+        tabLayout.setSelectedTabIndicatorColor(Color.TRANSPARENT);
     }
 
     @Override

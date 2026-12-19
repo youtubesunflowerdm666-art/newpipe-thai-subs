@@ -6,22 +6,24 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="?attr/selectableItemBackground"
-    android:paddingTop="@dimen/margin_small"
-    android:paddingBottom="@dimen/spacing_micro"
     android:clickable="true"
-    android:focusable="true">
+    android:focusable="true"
+    android:paddingBottom="12dp">
 
-    <ImageView
+    <com.google.android.material.imageview.ShapeableImageView
         android:id="@+id/itemThumbnailView"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        android:scaleType="fitStart"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="12dp"
+        android:layout_marginEnd="12dp"
+        android:scaleType="centerCrop"
         android:src="@drawable/placeholder_thumbnail_playlist"
         app:layout_constraintDimensionRatio="16:9"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
-        tools:ignore="RtlHardcoded" />
+        app:shapeAppearanceOverlay="@style/YouTubeThumbnail" />
 
     <View
         android:id="@+id/videoCountOverlay"
@@ -47,8 +49,6 @@
         app:layout_constraintVertical_chainStyle="packed"
         tools:text="314159" />
 
-    <!--    playIcon includes 8dp start margin to give center aligned look
-            when placed next to the video count -->
     <androidx.appcompat.widget.AppCompatImageView
         android:id="@+id/playIcon"
         android:layout_width="@dimen/player_main_buttons_min_width"
@@ -65,28 +65,32 @@
         android:id="@+id/itemTitleView"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="@dimen/margin_small"
-        android:layout_marginTop="@dimen/spacing_nano"
-        android:layout_marginEnd="@dimen/margin_small"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="12dp"
         android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
         android:maxLines="2"
         android:textAppearance="?android:textAppearanceListItem"
+        android:textColor="?android:attr/textColorPrimary"
+        android:textSize="16sp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/itemThumbnailView"
-        tools:ignore="RtlHardcoded"
-        tools:text="Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nunc tristique vitae sem vitae blanditLorem ipsumLorem ipsumLorem ipsumLorem ipsumLorem ipsumLorem ipsumLorem ipsum" />
+        tools:text="Lorem ipsum dolor sit amet, consectetur adipiscing elit." />
 
     <org.schabi.newpipe.views.NewPipeTextView
         android:id="@+id/itemUploaderView"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
         android:lines="1"
         android:textAppearance="?android:textAppearanceSmall"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="13sp"
         app:layout_constraintEnd_toEndOf="@id/itemTitleView"
         app:layout_constraintStart_toStartOf="@id/itemTitleView"
         app:layout_constraintTop_toBottomOf="@id/itemTitleView"
-        tools:ignore="RtlHardcoded"
         tools:text="Uploader" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

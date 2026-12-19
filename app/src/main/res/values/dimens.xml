@@ -68,16 +68,16 @@
 
     <!-- Video Item Detail View Dimensions-->
     <!-- Text Size -->
-    <dimen name="video_item_detail_title_text_size">15sp</dimen>
+    <dimen name="video_item_detail_title_text_size">18sp</dimen>
     <dimen name="video_item_detail_views_text_size">13sp</dimen>
     <dimen name="video_item_detail_likes_text_size">12sp</dimen>
     <dimen name="video_item_detail_uploader_text_size">12sp</dimen>
-    <dimen name="video_item_detail_sub_channel_text_size">14sp</dimen>
+    <dimen name="video_item_detail_sub_channel_text_size">15sp</dimen>
     <dimen name="video_item_detail_upload_date_text_size">13sp</dimen>
     <dimen name="video_item_detail_description_text_size">13sp</dimen>
     <dimen name="channel_rss_title_size">12sp</dimen>
     <!-- Elements Size -->
-    <dimen name="video_item_detail_uploader_image_size">32dp</dimen>
+    <dimen name="video_item_detail_uploader_image_size">40dp</dimen>
     <dimen name="video_item_detail_pinned_image_width">18sp</dimen>
     <dimen name="video_item_detail_pinned_image_height">18sp</dimen>
     <dimen name="video_item_detail_sub_channel_image_size">16dp</dimen>
@@ -93,10 +93,11 @@
     <dimen name="video_item_detail_heart_margin">5dp</dimen>
     <dimen name="video_item_detail_error_panel_margin">50dp</dimen>
     <!-- Control panel -->
-    <dimen name="detail_control_text_size">12sp</dimen>
+    <dimen name="detail_control_text_size">11sp</dimen>
     <dimen name="detail_control_width">80dp</dimen>
     <dimen name="detail_control_height">55dp</dimen>
     <dimen name="detail_control_padding">6dp</dimen>
+    <dimen name="bottom_nav_height">60dp</dimen>
     <!-- Default screen margins, per the Android Design guidelines. -->
     <dimen name="activity_horizontal_margin">16dp</dimen>
     <dimen name="activity_vertical_margin">16dp</dimen>

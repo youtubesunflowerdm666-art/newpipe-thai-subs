@@ -485,6 +485,13 @@
          translation endpoints directly from the device. -->
     <string name="thai_subs_api_endpoint" translatable="false">https://apioubycy.wispbyte.app/translate</string>
     <string name="thai_subs_api_token" translatable="false"></string>
+    <!-- YouTube-style bottom navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_subscriptions">Subscriptions</string>
+    <string name="nav_feed">Feed</string>
+    <string name="nav_library">Library</string>
+    <string name="nav_you">You</string>
+    <string name="more_options">More options</string>
     <!-- Caption Settings -->
     <string name="caption_setting_title">Captions</string>
     <string name="caption_setting_description">Modify player caption text scale and background styles. Requires app restart to take effect</string>

@@ -27,6 +27,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -42,7 +43,9 @@ import android.webkit.WebView;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.Spinner;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -52,6 +55,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.GravityCompat;
+import androidx.core.widget.ImageViewCompat;
 import androidx.drawerlayout.widget.DrawerLayout;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentContainerView;
@@ -61,6 +65,7 @@ import androidx.preference.PreferenceManager;
 import com.google.android.material.bottomsheet.BottomSheetBehavior;
 
 import org.schabi.newpipe.databinding.ActivityMainBinding;
+import org.schabi.newpipe.databinding.BottomNavLayoutBinding;
 import org.schabi.newpipe.databinding.DrawerHeaderBinding;
 import org.schabi.newpipe.databinding.DrawerLayoutBinding;
 import org.schabi.newpipe.databinding.InstanceSpinnerLayoutBinding;
@@ -76,7 +81,11 @@ import org.schabi.newpipe.fragments.MainFragment;
 import org.schabi.newpipe.fragments.detail.VideoDetailFragment;
 import org.schabi.newpipe.fragments.list.comments.CommentRepliesFragment;
 import org.schabi.newpipe.fragments.list.search.SearchFragment;
+import org.schabi.newpipe.local.bookmark.BookmarkFragment;
+import org.schabi.newpipe.local.feed.FeedFragment;
 import org.schabi.newpipe.local.feed.notifications.NotificationWorker;
+import org.schabi.newpipe.local.history.StatisticsPlaylistFragment;
+import org.schabi.newpipe.local.subscription.SubscriptionFragment;
 import org.schabi.newpipe.player.Player;
 import org.schabi.newpipe.player.event.OnKeyDownListener;
 import org.schabi.newpipe.player.helper.PlayerHolder;
@@ -110,6 +119,7 @@ public class MainActivity extends AppCompatActivity {
     public static final boolean DEBUG = !BuildConfig.BUILD_TYPE.equals("release");
 
     private ActivityMainBinding mainBinding;
+    private BottomNavLayoutBinding bottomNavBinding;
     private DrawerHeaderBinding drawerHeaderBinding;
     private DrawerLayoutBinding drawerLayoutBinding;
     private ToolbarLayoutBinding toolbarLayoutBinding;
@@ -171,6 +181,7 @@ public class MainActivity extends AppCompatActivity {
         drawerHeaderBinding = DrawerHeaderBinding.bind(drawerLayoutBinding.navigation
                 .getHeaderView(0));
         toolbarLayoutBinding = mainBinding.toolbarLayout;
+        bottomNavBinding = mainBinding.bottomNavigation;
         setContentView(mainBinding.getRoot());
 
         if (getSupportFragmentManager().getBackStackEntryCount() == 0) {
@@ -183,6 +194,7 @@ public class MainActivity extends AppCompatActivity {
         } catch (final Exception e) {
             ErrorUtil.showUiErrorSnackbar(this, "Setting up drawer", e);
         }
+        setupBottomNav();
         if (DeviceUtils.isTv(this)) {
             FocusOverlayView.setupFocusObserver(this);
         }
@@ -266,6 +278,119 @@ public class MainActivity extends AppCompatActivity {
 
         drawerLayoutBinding.navigation.setNavigationItemSelectedListener(this::drawerItemSelected);
         setupDrawerHeader();
+    }
+
+    private void setupBottomNav() {
+        bottomNavBinding.navHome.setOnClickListener(v -> {
+            selectBottomNav(R.id.nav_home);
+            NavigationHelper.gotoMainFragment(getSupportFragmentManager());
+        });
+        bottomNavBinding.navSubscriptions.setOnClickListener(v -> {
+            selectBottomNav(R.id.nav_subscriptions);
+            if (!(currentFragment() instanceof SubscriptionFragment)) {
+                NavigationHelper.openSubscriptionFragment(getSupportFragmentManager());
+            }
+        });
+        bottomNavBinding.navFeed.setOnClickListener(v -> {
+            selectBottomNav(R.id.nav_feed);
+            if (!(currentFragment() instanceof FeedFragment)) {
+                NavigationHelper.openFeedFragment(getSupportFragmentManager());
+            }
+        });
+        bottomNavBinding.navLibrary.setOnClickListener(v -> {
+            selectBottomNav(R.id.nav_library);
+            if (!(currentFragment() instanceof BookmarkFragment)) {
+                NavigationHelper.openBookmarksFragment(getSupportFragmentManager());
+            }
+        });
+        bottomNavBinding.navYou.setOnClickListener(v -> {
+            selectBottomNav(R.id.nav_you);
+            if (!(currentFragment() instanceof StatisticsPlaylistFragment)) {
+                NavigationHelper.openStatisticFragment(getSupportFragmentManager());
+            }
+        });
+
+        toolbarLayoutBinding.toolbarAvatar.setOnClickListener(v -> mainBinding.getRoot().open());
+
+        getSupportFragmentManager().addOnBackStackChangedListener(this::updateBottomNav);
+
+        final View bottomNav = mainBinding.bottomNavigation.getRoot();
+        final int miniPlayerHeight =
+                getResources().getDimensionPixelSize(R.dimen.mini_player_height);
+        final BottomSheetBehavior<FragmentContainerView> playerBehavior =
+                BottomSheetBehavior.from(mainBinding.fragmentPlayerHolder);
+        playerBehavior.addBottomSheetCallback(new BottomSheetBehavior.BottomSheetCallback() {
+            @Override
+            public void onStateChanged(@NonNull final View bottomSheet, final int newState) { }
+
+            @Override
+            public void onSlide(@NonNull final View bottomSheet, final float slideOffset) {
+                // Keep the bar above the collapsed mini player, like YouTube does
+                final float visible = Math.max(0f, Math.min(1f, slideOffset + 1f));
+                bottomNav.setTranslationY(-miniPlayerHeight * visible);
+            }
+        });
+    }
+
+    private void selectBottomNav(final int selectedId) {
+        setNavItemSelected(bottomNavBinding.navHome, selectedId == R.id.nav_home);
+        setNavItemSelected(bottomNavBinding.navSubscriptions,
+                selectedId == R.id.nav_subscriptions);
+        setNavItemSelected(bottomNavBinding.navFeed, selectedId == R.id.nav_feed);
+        setNavItemSelected(bottomNavBinding.navLibrary, selectedId == R.id.nav_library);
+        setNavItemSelected(bottomNavBinding.navYou, selectedId == R.id.nav_you);
+    }
+
+    private void setNavItemSelected(final ViewGroup item, final boolean selected) {
+        final int color = ContextCompat.getColor(this,
+                selected ? R.color.white : R.color.youtube_text_secondary);
+        for (int i = 0; i < item.getChildCount(); i++) {
+            final View child = item.getChildAt(i);
+            if (child instanceof ImageView) {
+                ImageViewCompat.setImageTintList((ImageView) child,
+                        ColorStateList.valueOf(color));
+            } else if (child instanceof TextView) {
+                ((TextView) child).setTextColor(color);
+            }
+        }
+        item.setSelected(selected);
+    }
+
+    @Nullable
+    private Fragment currentFragment() {
+        return getSupportFragmentManager().findFragmentById(R.id.fragment_holder);
+    }
+
+    private void updateBottomNav() {
+        if (bottomNavBinding == null) {
+            return;
+        }
+        final Fragment fragment = currentFragment();
+        final boolean hide = fragment instanceof VideoDetailFragment
+                || fragment instanceof CommentRepliesFragment;
+        final View bottomNav = mainBinding.bottomNavigation.getRoot();
+        bottomNav.setVisibility(hide ? View.GONE : View.VISIBLE);
+
+        final ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams)
+                mainBinding.fragmentHolder.getLayoutParams();
+        final int bottomMargin = hide ? 0
+                : getResources().getDimensionPixelSize(R.dimen.bottom_nav_height);
+        if (params.bottomMargin != bottomMargin) {
+            params.bottomMargin = bottomMargin;
+            mainBinding.fragmentHolder.setLayoutParams(params);
+        }
+
+        if (fragment instanceof MainFragment) {
+            selectBottomNav(R.id.nav_home);
+        } else if (fragment instanceof SubscriptionFragment) {
+            selectBottomNav(R.id.nav_subscriptions);
+        } else if (fragment instanceof FeedFragment) {
+            selectBottomNav(R.id.nav_feed);
+        } else if (fragment instanceof BookmarkFragment) {
+            selectBottomNav(R.id.nav_library);
+        } else if (fragment instanceof StatisticsPlaylistFragment) {
+            selectBottomNav(R.id.nav_you);
+        }
     }
 
     /**
@@ -558,6 +683,8 @@ public class MainActivity extends AppCompatActivity {
                 getString(R.string.enable_watch_history_key), true);
         drawerLayoutBinding.navigation.getMenu().findItem(ITEM_ID_HISTORY)
                 .setVisible(isHistoryEnabled);
+
+        updateBottomNav();
     }
 
     @Override
@@ -793,6 +920,7 @@ public class MainActivity extends AppCompatActivity {
             getSupportActionBar().setDisplayHomeAsUpEnabled(false);
             getSupportActionBar().setDisplayShowTitleEnabled(false);
             toolbarLayoutBinding.toolbarLogo.setVisibility(View.VISIBLE);
+            toolbarLayoutBinding.toolbarAvatar.setVisibility(View.VISIBLE);
             if (toggle != null) {
                 toggle.syncState();
                 toolbarLayoutBinding.toolbar.setNavigationOnClickListener(v -> mainBinding.getRoot()
@@ -802,6 +930,7 @@ public class MainActivity extends AppCompatActivity {
         } else {
             getSupportActionBar().setDisplayShowTitleEnabled(true);
             toolbarLayoutBinding.toolbarLogo.setVisibility(View.GONE);
+            toolbarLayoutBinding.toolbarAvatar.setVisibility(View.GONE);
             mainBinding.getRoot().setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
             toolbarLayoutBinding.toolbar.setNavigationOnClickListener(v -> onHomeButtonPressed());

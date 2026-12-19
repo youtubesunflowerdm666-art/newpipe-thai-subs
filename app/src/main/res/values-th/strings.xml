@@ -475,4 +475,11 @@
     <string name="artists">ศิลปิน</string>
     <string name="short_thousand">%sK</string>
     <string name="short_billion">%sB</string>
+    <!-- YouTube-style bottom navigation -->
+    <string name="nav_home">หน้าแรก</string>
+    <string name="nav_subscriptions">การติดตาม</string>
+    <string name="nav_feed">ฟีด</string>
+    <string name="nav_library">คลัง</string>
+    <string name="nav_you">คุณ</string>
+    <string name="more_options">ตัวเลือกเพิ่มเติม</string>
 </resources>
